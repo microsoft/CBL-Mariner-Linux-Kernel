@@ -2003,6 +2003,7 @@ init_cifs(void)
 		goto out_clean_proc;
 	}
 
+	smb3_crypto_register();
 	return 0;
 
 out_clean_proc:
@@ -2071,6 +2072,8 @@ exit_cifs(void)
 	destroy_workqueue(serverclose_wq);
 	destroy_workqueue(cfid_put_wq);
 	destroy_workqueue(cifsiod_wq);
+	smb3_crypto_unregister();
+	cifs_proc_clean();
 }
 
 MODULE_AUTHOR("Steve French");
