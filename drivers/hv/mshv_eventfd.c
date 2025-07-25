@@ -169,6 +169,10 @@ static int mshv_try_assert_irq_fast(struct mshv_irqfd *irqfd)
 		return -EOPNOTSUPP;
 #endif
 
+	/* The lapic id comes from userland, it could be anything */
+	if (irq->lapic_apic_id >= MSHV_MAX_VPS)
+		return -EINVAL;
+
 	/*
 	 * Pairs with smp_store_release() in mshv_partition_ioctl_create_vp().
 	 * MSHV_IRQFD does not require the target lapic_apic_id to refer to an
@@ -177,6 +181,9 @@ static int mshv_try_assert_irq_fast(struct mshv_irqfd *irqfd)
 	 * initialising stores are visible.
 	 */
 	vp = smp_load_acquire(&partition->pt_vp_array[irq->lapic_apic_id]);
+	/* The lapic id could even refer to a VP that doesn't exist (yet). */
+	if (!vp)
+		return -EINVAL;
 
 	if (!vp->vp_register_page)
 		return -EOPNOTSUPP;
