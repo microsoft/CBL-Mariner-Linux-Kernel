@@ -547,7 +547,6 @@ void __init hyperv_init(void)
 		memunmap(src);
 
 		hv_remap_tsc_clocksource();
-		hv_sleep_notifiers_register();
 
 		/* mark ram reserved for hypervisor as owned by hypervisor */
 		hv_mark_resources();

@@ -17,6 +17,10 @@
 #include <linux/acpi.h>
 #include <linux/notifier.h>
 #include <linux/reboot.h>
+#ifdef CONFIG_X86
+#include <asm/reboot.h>
+#include <asm/irqflags.h>
+#endif
 
 #include "mshv.h"
 
@@ -196,53 +200,53 @@ static int hv_initialize_sleep_states(void)
 	return 0;
 }
 
-/*
- * This notifier initializes sleep states in mshv hypervisor which will be
- * used during power off.
- */
-static int hv_reboot_notifier_handler(struct notifier_block *this,
-				      unsigned long code, void *another)
-{
-	int ret = 0;
-
-	if (code == SYS_HALT || code == SYS_POWER_OFF)
-		ret = hv_initialize_sleep_states();
-
-	return ret ? NOTIFY_DONE : NOTIFY_OK;
-}
-
-static struct notifier_block hv_reboot_notifier = {
-	.notifier_call = hv_reboot_notifier_handler,
-};
-
-void hv_sleep_notifiers_register(void)
-{
-	int ret;
-
-	ret = register_reboot_notifier(&hv_reboot_notifier);
-	if (ret)
-		pr_err("%s: cannot register reboot notifier %d\n", __func__,
-		       ret);
-}
-
-/*
- * Power off the machine by entering S5 sleep state via Hyper-V hypercall.
- * This call does not return if successful.
- */
+/* S5 via hypercall; should not return. Halt if it does. */
 void hv_machine_power_off(void)
 {
 	unsigned long flags;
 	struct hv_input_enter_sleep_state *in;
+	u64 status;
 
 	local_irq_save(flags);
 	in = *this_cpu_ptr(hyperv_pcpu_input_arg);
 	in->sleep_state = HV_SLEEP_STATE_S5;
 
-	(void)hv_do_hypercall(HVCALL_ENTER_SLEEP_STATE, in, NULL);
+	status = hv_do_hypercall(HVCALL_ENTER_SLEEP_STATE, in, NULL);
 	local_irq_restore(flags);
 
-	/* should never reach here */
-	BUG();
+	pr_emerg("mshv: HVCALL_ENTER_SLEEP_STATE returned %s; halting\n",
+		 hv_result_to_string(status));
 
+	local_irq_disable();
+	while (true)
+		native_halt();
 }
+
+/*
+ * Install hv_machine_power_off() only if the sleep-state capability bit
+ * is set and S5 registration succeeds; otherwise let ACPI drive shutdown.
+ * late_initcall: ACPI is ready, machine_ops still writable.
+ */
+static int __init hv_probe_and_install_power_off(void)
+{
+	int ret;
+
+	if (!hv_root_partition())
+		return 0;
+
+	if (!(ms_hyperv.misc_features &
+	      HV_X64_HYPERVISOR_SLEEP_STATE_AVAILABLE))
+		return 0;
+
+	ret = hv_initialize_sleep_states();
+	if (ret) {
+		pr_warn("mshv: S5 registration failed (%d); leaving default power-off in place\n",
+			ret);
+		return 0;
+	}
+
+	machine_ops.power_off = hv_machine_power_off;
+	return 0;
+}
+late_initcall(hv_probe_and_install_power_off);
 #endif
