@@ -64,18 +64,41 @@ DECLARE_STATIC_CALL(hv_hypercall, hv_std_hypercall);
 #define HV_AP_INIT_GPAT_DEFAULT		0x0007040600070406ULL
 #define HV_AP_SEGMENT_LIMIT		0xffffffff
 
+#ifdef CONFIG_X86_64
+#define HV_ARCH_HAS_HYPERCALL_RAW
+static inline bool hv_result_timeout(u64 status);
+static inline u64 hv_do_hypercall_raw(u64 control, void *input, void *output)
+{
+	u64 input_address = input ? virt_to_phys(input) : 0;
+	u64 output_address = output ? virt_to_phys(output) : 0;
+
+	return static_call_mod(hv_hypercall)(control, input_address,
+					 output_address);
+}
+#endif
+
 /*
  * If the hypercall involves no input or output parameters, the hypervisor
  * ignores the corresponding GPA pointer.
  */
 static inline u64 hv_do_hypercall(u64 control, void *input, void *output)
 {
+#ifdef CONFIG_X86_64
+	u64 status;
+
+	if (!hv_isolation_hw_cvm())
+		return hv_do_hypercall_raw(control, input, output);
+
+	for (;;) {
+		status = hv_do_hypercall_raw(control, input, output);
+		if (!hv_result_timeout(status))
+			return status;
+
+		touch_nmi_watchdog();
+	}
+#else
 	u64 input_address = input ? virt_to_phys(input) : 0;
 	u64 output_address = output ? virt_to_phys(output) : 0;
-
-#ifdef CONFIG_X86_64
-	return static_call_mod(hv_hypercall)(control, input_address, output_address);
-#else
 	u32 input_address_hi = upper_32_bits(input_address);
 	u32 input_address_lo = lower_32_bits(input_address);
 	u32 output_address_hi = upper_32_bits(output_address);

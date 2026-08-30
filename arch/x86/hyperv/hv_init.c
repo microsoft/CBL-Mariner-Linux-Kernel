@@ -702,7 +702,6 @@ EXPORT_SYMBOL_GPL(hv_is_hyperv_initialized);
 
 int hv_apicid_to_vp_index(u32 apic_id)
 {
-	u64 control;
 	u64 status;
 	unsigned long irq_flags;
 	struct hv_get_vp_from_apic_id_in *input;
@@ -717,8 +716,8 @@ int hv_apicid_to_vp_index(u32 apic_id)
 
 	output = *this_cpu_ptr(hyperv_pcpu_output_arg);
 
-	control = HV_HYPERCALL_REP_COMP_1 | HVCALL_GET_VP_INDEX_FROM_APIC_ID;
-	status = hv_do_hypercall(control, input, output);
+	status = hv_do_rep_hypercall(HVCALL_GET_VP_INDEX_FROM_APIC_ID, 1, 0,
+				     input, output);
 	ret = output[0];
 
 	local_irq_restore(irq_flags);

@@ -287,7 +287,6 @@ void __init hv_get_partition_id(void)
 #if IS_ENABLED(CONFIG_HYPERV_VTL_MODE)
 u8 __init get_vtl(void)
 {
-	u64 control = HV_HYPERCALL_REP_COMP_1 | HVCALL_GET_VP_REGISTERS;
 	struct hv_input_get_vp_registers *input;
 	struct hv_output_get_vp_registers *output;
 	unsigned long flags;
@@ -303,7 +302,8 @@ u8 __init get_vtl(void)
 	input->input_vtl.as_uint8 = 0;
 	input->names[0] = HV_REGISTER_VSM_VP_STATUS;
 
-	ret = hv_do_hypercall(control, input, output);
+	ret = hv_do_rep_hypercall(HVCALL_GET_VP_REGISTERS, 1, 0,
+				  input, output);
 	if (hv_result_success(ret)) {
 		ret = output->values[0].reg8 & HV_VTL_MASK;
 	} else {

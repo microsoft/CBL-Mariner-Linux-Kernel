@@ -297,7 +297,7 @@ int hv_snp_boot_ap(u32 apic_id, unsigned long start_ip, unsigned int cpu)
 		__get_free_page(GFP_KERNEL | __GFP_ZERO);
 	struct sev_es_save_area *cur_vmsa;
 	struct desc_ptr gdtr;
-	u64 ret, retry = 5;
+	u64 ret;
 	struct hv_input_start_vp *start_vp_input;
 	unsigned long flags;
 	int vp_index;
@@ -361,10 +361,7 @@ int hv_snp_boot_ap(u32 apic_id, unsigned long start_ip, unsigned int cpu)
 	start_vp_input->target_vtl.target_vtl = ms_hyperv.vtl;
 	*(u64 *)&start_vp_input->vp_context = __pa(vmsa) | 1;
 
-	do {
-		ret = hv_do_hypercall(HVCALL_START_VP,
-				      start_vp_input, NULL);
-	} while (hv_result(ret) == HV_STATUS_TIMEOUT && retry--);
+	ret = hv_do_hypercall(HVCALL_START_VP, start_vp_input, NULL);
 
 	local_irq_restore(flags);
 

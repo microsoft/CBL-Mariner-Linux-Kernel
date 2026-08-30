@@ -76,6 +76,13 @@ extern void * __percpu *hyperv_pcpu_input_arg;
 extern void * __percpu *hyperv_pcpu_output_arg;
 
 u64 hv_do_hypercall(u64 control, void *inputaddr, void *outputaddr);
+#ifndef HV_ARCH_HAS_HYPERCALL_RAW
+/* Architectures with hypercall policy must provide their raw transport. */
+static inline u64 hv_do_hypercall_raw(u64 control, void *input, void *output)
+{
+	return hv_do_hypercall(control, input, output);
+}
+#endif
 u64 hv_do_fast_hypercall8(u64 control, u64 input8);
 u64 hv_do_fast_hypercall16(u64 control, u64 input1, u64 input2);
 static inline bool hv_parent_partition(void);
@@ -142,7 +149,7 @@ static inline u64 hv_do_rep_hypercall_reg(u16 code, u16 rep_count,
 	control |= (u64)rep_count << HV_HYPERCALL_REP_COMP_OFFSET;
 	control |= (u64)rep_start << HV_HYPERCALL_REP_START_OFFSET;
 
-	return hv_do_hypercall(control, input, output);
+	return hv_do_hypercall_raw(control, input, output);
 }
 
 static inline u64 hv_do_rep_hypercall_cvm(u16 code, u16 rep_count,
@@ -157,7 +164,7 @@ static inline u64 hv_do_rep_hypercall_cvm(u16 code, u16 rep_count,
 	control |= (u64)rep_start << HV_HYPERCALL_REP_START_OFFSET;
 
 	for (;;) {
-		status = hv_do_hypercall(control, input, output);
+		status = hv_do_hypercall_raw(control, input, output);
 
 		if (!hv_result_timeout(status))
 			return status;
