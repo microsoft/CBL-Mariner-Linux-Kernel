@@ -198,7 +198,5 @@ efi_status_t mshv_efi_setup(struct boot_params *boot_params)
 
 	sd_block[nr_ranges - 1].sd.next = 0;
 
-	efi_bs_call(free_pool, mem_map);
-
 	return EFI_SUCCESS;
 }
