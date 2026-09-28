@@ -374,6 +374,7 @@ struct hv_input_map_gpa_pages {
 	u64 source_gpa_page_list[];
 } __packed;
 
+/* HV_GPA_PAGE_ACCESS_STATE_FLAGS */
 union hv_gpa_page_access_state_flags {
 	struct {
 		u64 clear_accessed : 1;
@@ -398,6 +399,43 @@ union hv_gpa_page_access_state {
 		u8 reserved: 6;
 	};
 	u8 as_uint8;
+} __packed;
+
+/* HV_PAGE_ACCESS_TRACKING_GRANULARITY */
+enum hv_page_access_tracking_granularity {
+	HV_PAGE_ACCESS_TRACKING_GRANULARITY_SMALL_PAGE,
+	HV_PAGE_ACCESS_TRACKING_GRANULARITY_LARGE_PAGE,
+	HV_PAGE_ACCESS_TRACKING_GRANULARITY_MAX,
+};
+
+/* HV_PARTITION_PAGE_ACCESS_TRACKING_CONFIG */
+union hv_partition_page_access_tracking_config {
+	struct {
+		u64 enabled : 1;
+		u64 granularity : 2;
+		u64 range_enabled : 1;
+		u64 reserved : 60;
+	} __packed;
+	u64 as_uint64;
+} __packed;
+
+/* HV_GPA_ACCESS_TRACKING_RANGE_SIZE */
+enum hv_gpa_access_tracking_range_size {
+	HV_GPA_ACCESS_TRACKING_RANGE_4K,
+	HV_GPA_ACCESS_TRACKING_RANGE_2M,
+	HV_GPA_ACCESS_TRACKING_RANGE_1G,
+	HV_GPA_ACCESS_TRACKING_RANGE_512G,
+	HV_GPA_ACCESS_TRACKING_RANGE_256T,
+	HV_GPA_ACCESS_TRACKING_RANGE_MAX,
+};
+
+/* HV_INPUT_GET_GPA_RANGES_ACCESS_STATE */
+struct hv_input_get_gpa_ranges_access_state {
+	u64 partition_id;
+	union hv_gpa_page_access_state_flags flags;
+	u64 base_gpa_page;
+	u32 range_size; /* enum hv_gpa_access_tracking_range_size */
+	u32 reserved;
 } __packed;
 
 enum hv_crashdump_action {

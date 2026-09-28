@@ -2160,6 +2160,80 @@ free_return:
 	return ret;
 }
 
+/*
+ * Query the access states for a range of guest physical addresses (GPAs).
+ * This cannot be a pass-through ioctl because the driver must validate the
+ * request, limit it to one hypercall batch, and copy each completed state
+ * byte to userspace. All state is local to the request so callers, such as
+ * live migration frameworks, may issue queries concurrently.
+ */
+static long
+mshv_partition_ioctl_get_range_access(struct mshv_partition *partition,
+				      void __user *user_args)
+{
+	struct mshv_gpap_range_access_states args;
+	union hv_gpa_page_access_state_flags hv_flags = {};
+	union hv_gpa_page_access_state *states;
+	unsigned long states_buf_sz;
+	u64 range_pages, batch_count, written, hvcall_status;
+	long ret = 0;
+
+	if (copy_from_user(&args, user_args, sizeof(args)))
+		return -EFAULT;
+
+	if (args.flags & ~MSHV_GPAP_ACCESS_FLAGS_MASK ||
+	    args.range_size >= MSHV_GPAP_ACCESS_RANGE_COUNT ||
+	    mshv_field_nonzero(args, rsvd) || !args.range_count ||
+	    !args.output_buffer)
+		return -EINVAL;
+
+	hv_flags.as_uint64 = args.flags;
+	if (args.range_size == MSHV_GPAP_ACCESS_RANGE_4K) {
+		if ((hv_flags.clear_accessed && hv_flags.set_accessed) ||
+		    (hv_flags.clear_dirty && hv_flags.set_dirty))
+			return -EINVAL;
+	} else if (hv_flags.set_accessed || hv_flags.set_dirty ||
+		   hv_flags.clear_accessed != hv_flags.clear_dirty) {
+		return -EINVAL;
+	}
+
+	range_pages = 1ULL << (HV_GPA_ACCESS_RANGE_SHIFT * args.range_size);
+
+	if ((args.gpap_base & (range_pages - 1)) ||
+	    args.range_count - 1 >
+		(U64_MAX - args.gpap_base) / range_pages)
+		return -EINVAL;
+
+	batch_count = min_t(u64, args.range_count,
+			    MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE);
+	if (check_mul_overflow(batch_count, sizeof(*states), &states_buf_sz))
+		return -E2BIG;
+
+	states = kmalloc(states_buf_sz, GFP_KERNEL);
+	if (!states)
+		return -ENOMEM;
+
+	hvcall_status = hv_call_get_gpa_range_access_states(
+		partition->pt_id, batch_count, args.gpap_base, args.range_size,
+		hv_flags, states);
+
+	written = hv_repcomp(hvcall_status);
+	ret = hv_result_to_errno(hvcall_status);
+	if (written &&
+	    copy_to_user((void __user *)args.output_buffer, states, written)) {
+		ret = -EFAULT;
+		goto free_return;
+	}
+
+	args.hvcall_status = hvcall_status;
+	if (copy_to_user(user_args, &args, sizeof(args)))
+		ret = -EFAULT;
+
+free_return:
+	kfree(states);
+	return ret;
+}
+
 static long
 mshv_partition_ioctl_set_msi_routing(struct mshv_partition *partition,
 				     void __user *user_args)
@@ -2643,6 +2717,9 @@ mshv_partition_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 	case MSHV_GET_GPAP_ACCESS_BITMAP:
 		ret = mshv_partition_ioctl_get_gpap_access_bitmap(partition,
 								  uarg);
+		break;
+	case MSHV_GET_GPAP_RANGE_ACCESS:
+		ret = mshv_partition_ioctl_get_range_access(partition, uarg);
 		break;
 	case MSHV_ROOT_HVCALL:
 		ret = mshv_ioctl_passthru_hvcall(partition, true, uarg);

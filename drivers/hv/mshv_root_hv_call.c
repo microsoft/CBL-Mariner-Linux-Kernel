@@ -483,6 +483,38 @@ int hv_call_get_gpa_access_states(u64 partition_id, u32 count, u64 gpa_base_pfn,
 	return hv_result_to_errno(status);
 }
 
+u64 hv_call_get_gpa_range_access_states(u64 partition_id, u64 batch_count,
+			       u64 gpa_base_pfn, u32 range_size,
+			       union hv_gpa_page_access_state_flags state_flags,
+			       union hv_gpa_page_access_state *states)
+{
+	struct hv_input_get_gpa_ranges_access_state *input_page;
+	union hv_gpa_page_access_state *output_page;
+	unsigned long flags;
+	u64 status;
+	int completed, i;
+
+	local_irq_save(flags);
+	input_page = *this_cpu_ptr(hyperv_pcpu_input_arg);
+	output_page = *this_cpu_ptr(hyperv_pcpu_output_arg);
+	memset(input_page, 0, sizeof(*input_page));
+	input_page->partition_id = partition_id;
+	input_page->flags = state_flags;
+	input_page->base_gpa_page = gpa_base_pfn;
+	input_page->range_size = range_size;
+
+	status = hv_do_rep_hypercall(HVCALL_GET_GPA_RANGES_ACCESS_STATE,
+				     batch_count, 0, input_page, output_page);
+
+	completed = hv_repcomp(status);
+	for (i = 0; i < completed; i++)
+		states[i].as_uint8 = output_page[i].as_uint8;
+
+	local_irq_restore(flags);
+
+	return status;
+}
+
 int hv_call_assert_virtual_interrupt(u64 partition_id, u32 vector,
 				     u64 dest_addr,
 				     union hv_interrupt_control control)
