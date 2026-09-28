@@ -25,6 +25,9 @@ static_assert(HV_HYP_PAGE_SIZE == MSHV_HV_PAGE_SIZE);
 
 #define MSHV_PARTITIONS_HASH_BITS	9
 
+/* Each range size is 512 times larger than the previous size. */
+#define HV_GPA_ACCESS_RANGE_SHIFT	9
+
 #define MSHV_PIN_PAGES_BATCH_SIZE	(0x10000000ULL / HV_HYP_PAGE_SIZE)
 
 struct mshv_vp {
@@ -314,6 +317,10 @@ int hv_call_get_gpa_access_states(u64 partition_id, u32 count, u64 gpa_base_pfn,
 				  union hv_gpa_page_access_state_flags state_flags,
 				  int *written_total,
 				  union hv_gpa_page_access_state *states);
+u64 hv_call_get_gpa_range_access_states(
+		u64 partition_id, u64 count, u64 gpa_base_pfn, u32 range_size,
+		union hv_gpa_page_access_state_flags state_flags,
+		union hv_gpa_page_access_state *states);
 int hv_call_get_vp_state(u32 vp_index, u64 partition_id,
 			 struct hv_vp_state_data state_data,
 			 /* Choose between pages and ret_output */

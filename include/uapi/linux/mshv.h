@@ -232,6 +232,49 @@ struct mshv_gpap_access_bitmap {
 	__u64 bitmap_ptr;
 };
 
+#define MSHV_GPAP_ACCESS_CLEAR_ACCESSED	(1U << 0)
+#define MSHV_GPAP_ACCESS_SET_ACCESSED	(1U << 1)
+#define MSHV_GPAP_ACCESS_CLEAR_DIRTY	(1U << 2)
+#define MSHV_GPAP_ACCESS_SET_DIRTY	(1U << 3)
+#define MSHV_GPAP_ACCESS_FLAGS_MASK	0x0f
+
+enum {
+	MSHV_GPAP_ACCESS_RANGE_4K,
+	MSHV_GPAP_ACCESS_RANGE_2M,
+	MSHV_GPAP_ACCESS_RANGE_1G,
+	MSHV_GPAP_ACCESS_RANGE_512G,
+	MSHV_GPAP_ACCESS_RANGE_256T,
+	MSHV_GPAP_ACCESS_RANGE_COUNT
+};
+
+#define MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE	4095
+
+/**
+ * struct mshv_gpap_range_access_states - GPA range access states
+ * @flags: MSHV_GPAP_ACCESS_* flags for updating accessed and dirty state
+ * @range_size: Must be one of MSHV_GPAP_ACCESS_RANGE_*
+ * @rsvd: MBZ
+ * @range_count: Number of ranges
+ * @gpap_base: Base GPA page number, aligned to the range size
+ * @output_buffer: Output buffer containing one byte per range
+ * @hvcall_status: Raw hypercall status returned by the hypervisor
+ *
+ * Each two-bit entry in the byte contains the accessed bit followed by
+ * the dirty bit. The output buffer must be at least range_count bytes.
+ * A call to this hypercall processes at most one hypercall batch;
+ * Userspace must check the hvcall_status to determine how many
+ * ranges were actually processed.
+ */
+struct mshv_gpap_range_access_states {
+	__u8 flags;
+	__u8 range_size;
+	__u8 rsvd[6];
+	__u64 range_count;
+	__u64 gpap_base;
+	__u64 output_buffer;
+	__u64 hvcall_status;
+};
+
 enum {
 	MSHV_GPA_HOST_ACCESS_BIT_ACQUIRE,
 	MSHV_GPA_HOST_ACCESS_BIT_READABLE,
@@ -320,6 +363,8 @@ struct mshv_root_hvcall {
 #define MSHV_CREATE_DEVICE             _IOWR(MSHV_IOCTL, 0x08, struct mshv_create_device)
 #define MSHV_MODIFY_GPA_HOST_ACCESS	_IOW(MSHV_IOCTL, 0x09, struct mshv_modify_gpa_host_access)
 #define MSHV_IMPORT_ISOLATED_PAGES	_IOW(MSHV_IOCTL, 0x0A, struct mshv_import_isolated_pages)
+#define MSHV_GET_GPAP_RANGE_ACCESS	\
+		_IOWR(MSHV_IOCTL, 0x0B, struct mshv_gpap_range_access_states)
 
 /*
  * Deprecated partition ioctls - backward compat with older userspace mshv crate v0.3.0
