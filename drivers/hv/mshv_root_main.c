@@ -3270,9 +3270,8 @@ mshv_ioctl_create_partition(void __user *user_arg, struct device *module_dev)
 	if (ret)
 		goto free_partition;
 
-	ret = hv_call_create_partition(creation_flags,
-				       creation_properties,
-				       isolation_properties,
+	ret = hv_call_create_partition(creation_flags, &creation_properties,
+				       &isolation_properties,
 				       &partition->pt_id);
 	if (ret)
 		goto cleanup_irq_srcu;
