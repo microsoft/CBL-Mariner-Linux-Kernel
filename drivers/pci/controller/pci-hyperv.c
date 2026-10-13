@@ -292,12 +292,14 @@ struct tran_int_desc {
  * MAP_DEVICE_INTERRUPT hypercall in hv_arch_irq_unmask().  Keep the entry the
  * hypervisor returns next to the per-interrupt transaction descriptor so the
  * mapping can be removed again with UNMAP_DEVICE_INTERRUPT when the interrupt
- * is torn down.  tran_int_desc stays first: chip_data is used as a struct
+ * is torn down.  mapped_cpu and mapped_vector record the (CPU, vector) the
+ * entry targets.  tran_int_desc stays first: chip_data is used as a struct
  * tran_int_desc throughout this driver.
  */
 struct hv_msi_int_entry {
 	struct tran_int_desc		int_desc;
 	struct hv_interrupt_entry	hv_entry;
+	unsigned int			mapped_cpu;
 	unsigned int			mapped_vector;
 };
 
@@ -762,13 +764,16 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 		 *
 		 * This is also the re-target point.  The core calls us from
 		 * __irq_move_irq() with the interrupt masked once the new
-		 * vector has been assigned, so if the vector changed the vmbus
+		 * (CPU, vector) has been assigned, so if it changed the vmbus
 		 * interrupt is re-composed for it first -- PCI_CREATE_INTERRUPT
-		 * carries the vector, so the device would otherwise keep
-		 * signalling the one it was created with.
+		 * carries both, so the device would otherwise keep signalling
+		 * the ones it was created with.  x86 vectors are allocated per
+		 * CPU, so a move to another CPU can keep the same vector
+		 * number: the vector alone does not identify the route.
 		 */
 		struct hv_msi_int_entry *ie = data->chip_data;
 		unsigned int vec = hv_msi_get_int_vector(data);
+		unsigned int cpu;
 
 		/*
 		 * A NULL chip_data means hv_compose_msi_msg() failed and the
@@ -777,11 +782,16 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 		if (!ie)
 			return;
 
-		/* Already mapped for this vector, nothing changed. */
-		if (ie->mapped_vector == vec && ie->hv_entry.source)
+		/* Same CPU as hv_map_msi_interrupt() targets. */
+		cpu = cpumask_first(irq_data_get_effective_affinity_mask(data));
+
+		/* Already mapped for this (CPU, vector), nothing changed. */
+		if (ie->hv_entry.source && ie->mapped_cpu == cpu &&
+		    ie->mapped_vector == vec)
 			return;
 
-		if (ie->mapped_vector && ie->mapped_vector != vec) {
+		if (ie->mapped_vector &&
+		    (ie->mapped_cpu != cpu || ie->mapped_vector != vec)) {
 			struct msi_msg msg;
 
 			hv_compose_msi_msg(data, &msg);
@@ -799,6 +809,7 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 			ie->mapped_vector = 0;
 			return;
 		}
+		ie->mapped_cpu = cpu;
 		ie->mapped_vector = vec;
 	} else {
 		hv_irq_retarget_interrupt(data);
