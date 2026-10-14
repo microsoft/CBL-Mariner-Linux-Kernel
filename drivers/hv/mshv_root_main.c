@@ -1849,10 +1849,7 @@ mshv_map_user_memory(struct mshv_partition *partition,
 		 * pages that are already present (ported from main-6.6
 		 * commit a6ab020267dc).
 		 */
-		ret = hv_call_map_gpa_pages(partition->pt_id,
-					    region->start_gfn,
-					    region->nr_pages,
-					    HV_MAP_GPA_NO_ACCESS, NULL);
+		ret = mshv_region_map_no_access(region);
 		if (ret)
 			break;
 		ret = mshv_region_map_populated(region);
