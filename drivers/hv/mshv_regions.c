@@ -491,6 +491,31 @@ static int mshv_region_range_fault(struct mshv_mem_region *region,
 					   true);
 }
 
+/* No-access mappings have no backing pages, so only GFN alignment matters */
+int mshv_region_map_no_access(struct mshv_mem_region *region)
+{
+	u64 pt_id = region->partition->pt_id;
+	u64 gfn = region->start_gfn;
+	u64 head = min(region->nr_pages, ALIGN(gfn, PTRS_PER_PMD) - gfn);
+	u64 body = ALIGN_DOWN(region->nr_pages - head, PTRS_PER_PMD);
+	u64 tail = region->nr_pages - head - body;
+	int ret;
+
+	ret = hv_call_map_gpa_pages(pt_id, gfn, head,
+				    HV_MAP_GPA_NO_ACCESS, NULL);
+	if (ret)
+		return ret;
+
+	ret = hv_call_map_gpa_pages(pt_id, gfn + head, body,
+				    HV_MAP_GPA_NO_ACCESS |
+				    HV_MAP_GPA_LARGE_PAGE, NULL);
+	if (ret)
+		return ret;
+
+	return hv_call_map_gpa_pages(pt_id, gfn + head + body, tail,
+				     HV_MAP_GPA_NO_ACCESS, NULL);
+}
+
 /*
  * Collect any pages already populated in the userspace mapping and map
  * them into the hypervisor with full access. Missing pages remain
