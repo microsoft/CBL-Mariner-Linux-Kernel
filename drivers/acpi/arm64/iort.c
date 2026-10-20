@@ -19,6 +19,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/dma-map-ops.h>
+#include <asm/mshyperv.h>
 #include "init.h"
 
 #define IORT_TYPE_MASK(type)	(1 << (type))
@@ -1782,6 +1783,14 @@ static const struct iort_dev_config iort_arm_smmu_v3_pmcg_cfg __initconst = {
 static __init const struct iort_dev_config *iort_get_dev_cfg(
 			struct acpi_iort_node *node)
 {
+	/*
+	 * In a Hyper-V root partition, the hypervisor owns the physical SMMU
+	 * and exposes a virtual IOMMU via hypercalls. Skip creating platform
+	 * devices for physical SMMU/PMCG nodes from IORT.
+	 */
+	if (hv_root_partition())
+		return NULL;
+
 	switch (node->type) {
 	case ACPI_IORT_NODE_SMMU_V3:
 		return &iort_arm_smmu_v3_cfg;
