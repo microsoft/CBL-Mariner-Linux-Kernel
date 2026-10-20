@@ -1007,4 +1007,4 @@ static int __init hv_iommu_arm_init(void)
 
 	return hv_iommu_init();
 }
-device_initcall(hv_iommu_arm_init);
+subsys_initcall(hv_iommu_arm_init);
