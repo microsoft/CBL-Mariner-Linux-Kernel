@@ -3125,42 +3125,62 @@ static int mshv_snp_set_isolation_property(struct mshv_partition *partition,
 }
 
 /*
- * The driver does not know the isolation state or the isolation control of
- * the partition. The VMM changes them with MSHV_ROOT_HVCALL or
- * MSHV_SET_PARTITION_PROPERTY, and the hypervisor does not let the root read
- * them back. Instead of keeping a copy of that state in the driver, try each
- * cleanup step and let the hypervisor reject the steps that do not apply.
+ * Suspend each VP and clear its SEV control register. Keep trying after
+ * failures: successful partition finalization also deletes the VPs.
  */
-static int destroy_snp_partition_state(struct mshv_partition *partition)
+static int mshv_snp_stop_vps(struct mshv_partition *partition)
 {
 	struct hv_register_assoc explicit_suspend = {
 		.name = HV_REGISTER_EXPLICIT_SUSPEND,
 		.value.explicit_suspend.suspended = 1,
 	};
-	union hv_partition_isolation_control isolation_control = {};
 	struct mshv_vp *vp;
-	u64 status;
-	int i, ret;
+	int i, err, ret = 0;
 
 	for (i = 0; i < MSHV_MAX_VPS; i++) {
 		vp = partition->pt_vp_array[i];
 		if (!vp)
 			continue;
 
-		ret = mshv_set_vp_registers(vp->vp_index,
+		err = mshv_set_vp_registers(vp->vp_index,
 					    vp->vp_partition->pt_id, 1,
 					    &explicit_suspend);
-		if (ret) {
-			vp_err(vp, "Failed to set explicit suspend\n");
-			return ret;
+		if (err) {
+			vp_err(vp, "Failed to set explicit suspend: %d\n", err);
+			if (!ret)
+				ret = err;
 		}
 
-		ret = set_sev_control_register(vp, 0, 0);
-		if (ret) {
-			vp_err(vp, "Failed to clear SEV control register\n");
-			return ret;
+		err = set_sev_control_register(vp, 0, 0);
+		if (err) {
+			vp_err(vp, "Failed to clear SEV control register: %d\n",
+			       err);
+			if (!ret)
+				ret = err;
 		}
 	}
+
+	return ret;
+}
+
+/*
+ * The VMM can change isolation properties with MSHV_ROOT_HVCALL or
+ * MSHV_SET_PARTITION_PROPERTY, and the hypervisor does not let the root
+ * read them back. Try each cleanup step instead of tracking that state.
+ *
+ * Attempt to clear isolation control before unmapping guest memory,
+ * then stop VPs and request INSECURE_DIRTY. The hypervisor rejects that
+ * transition while pages remain assigned. Each step is best-effort;
+ * return the first error, and leave the release decision to finalization.
+ */
+static int destroy_snp_partition_state(struct mshv_partition *partition)
+{
+	union hv_partition_isolation_control isolation_control = {};
+	struct mshv_mem_region *region;
+	struct hlist_node *n;
+	u64 status;
+	int ret = 0;
+	int err;
 
 	/*
 	 * Clear the isolation control (the runnable bit). This fails if the
@@ -3168,37 +3188,51 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 	 * a runnable partition, the hypervisor refuses INSECURE_DIRTY below
 	 * with HV_STATUS_OPERATION_DENIED, and that failure is logged.
 	 */
-	ret = mshv_snp_set_isolation_property(
+	err = mshv_snp_set_isolation_property(
 		partition, HV_PARTITION_PROPERTY_ISOLATION_CONTROL,
 		isolation_control.as_uint64, &status);
-	if (ret)
-		return ret;
-	if (!hv_result_success(status))
+	if (err)
+		ret = err;
+	else if (!hv_result_success(status))
 		pt_dbg(partition, "Isolation control not cleared: %s\n",
 		       hv_result_to_string(status));
+
+	hlist_for_each_entry_safe(region, n, &partition->pt_mem_regions,
+				  hnode) {
+		err = mshv_region_unmap(region);
+		if (err) {
+			pt_err(partition,
+			       "Failed to unmap memory region (guest_pfn: %llu): %d\n",
+			       region->start_gfn, err);
+			if (!ret)
+				ret = err;
+		}
+	}
+
+	err = mshv_snp_stop_vps(partition);
+	if (err && !ret)
+		ret = err;
 
 	/*
 	 * The hypervisor allows INSECURE_DIRTY only from a secure state. A
 	 * partition that never became secure gets
 	 * HV_STATUS_INVALID_PARTITION_STATE, and it can be finalized as is.
 	 */
-	ret = mshv_snp_set_isolation_property(
+	err = mshv_snp_set_isolation_property(
 		partition, HV_PARTITION_PROPERTY_ISOLATION_STATE,
 		HV_PARTITION_ISOLATION_INSECURE_DIRTY, &status);
-	if (ret)
-		return ret;
-	if (hv_result(status) == HV_STATUS_INVALID_PARTITION_STATE) {
+	if (!err && hv_result(status) == HV_STATUS_INVALID_PARTITION_STATE) {
 		pt_dbg(partition, "Partition is not secure\n");
-		return 0;
-	}
-	if (!hv_result_success(status)) {
+	} else if (!err && !hv_result_success(status)) {
 		pt_err(partition,
 		       "Failed to set isolation state to INSECURE_DIRTY: %s\n",
 		       hv_result_to_string(status));
-		return hv_result_to_errno(status);
+		err = hv_result_to_errno(status);
 	}
+	if (err && !ret)
+		ret = err;
 
-	return 0;
+	return ret;
 }
 #endif
 
@@ -3227,11 +3261,6 @@ static void destroy_partition(struct mshv_partition *partition)
 	if (partition->pt_initialized) {
 #ifdef HV_SUPPORTS_SEV_SNP_GUESTS
 		if (mshv_partition_encrypted(partition)) {
-			hlist_for_each_entry_safe(region, n,
-						  &partition->pt_mem_regions,
-						  hnode)
-				mshv_region_unmap(region);
-
 			/*
 			 * Isolation cleanup is best-effort. Finalization below
 			 * must succeed before guest backing can be released.
