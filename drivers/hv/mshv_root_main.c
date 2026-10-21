@@ -2729,8 +2729,6 @@ mshv_partition_ioctl_complete_isolated_import(struct mshv_partition *partition,
 					       &args->import_data,
 					       mshv_async_hvcall_handler,
 					       partition);
-	if (!ret)
-		partition->import_completed = true;
 
 out:
 	kfree(args);
@@ -3106,13 +3104,42 @@ remove_partition(struct mshv_partition *partition)
 }
 
 #ifdef HV_SUPPORTS_SEV_SNP_GUESTS
+/*
+ * Sets an isolation property during SEV-SNP teardown. On success, *status
+ * holds the hypervisor status, so that the caller can ignore expected
+ * failures.
+ */
+static int mshv_snp_set_isolation_property(struct mshv_partition *partition,
+					   u64 code, u64 value, u64 *status)
+{
+	int ret;
+
+	ret = mshv_init_async_handler(partition);
+	if (ret)
+		return ret;
+
+	*status = hv_call_set_partition_property_status(
+		partition->pt_id, code, value, mshv_async_hvcall_handler,
+		partition);
+	return 0;
+}
+
+/*
+ * The driver does not know the isolation state or the isolation control of
+ * the partition. The VMM changes them with MSHV_ROOT_HVCALL or
+ * MSHV_SET_PARTITION_PROPERTY, and the hypervisor does not let the root read
+ * them back. Instead of keeping a copy of that state in the driver, try each
+ * cleanup step and let the hypervisor reject the steps that do not apply.
+ */
 static int destroy_snp_partition_state(struct mshv_partition *partition)
 {
 	struct hv_register_assoc explicit_suspend = {
 		.name = HV_REGISTER_EXPLICIT_SUSPEND,
 		.value.explicit_suspend.suspended = 1,
 	};
+	union hv_partition_isolation_control isolation_control = {};
 	struct mshv_vp *vp;
+	u64 status;
 	int i, ret;
 
 	for (i = 0; i < MSHV_MAX_VPS; i++) {
@@ -3135,37 +3162,43 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 		}
 	}
 
-	if (partition->import_completed) {
-		union hv_partition_isolation_control isolation_control = {};
-
-		ret = mshv_init_async_handler(partition);
-		if (ret)
-			return ret;
-
-		ret = hv_call_set_partition_property(
-				partition->pt_id,
-				HV_PARTITION_PROPERTY_ISOLATION_CONTROL,
-				isolation_control.as_uint64,
-				mshv_async_hvcall_handler, partition);
-		if (ret) {
-			pt_err(partition, "Failed to clear runnable bit\n");
-			return ret;
-		}
-	}
-
-	ret = mshv_init_async_handler(partition);
+	/*
+	 * Clear the isolation control (the runnable bit). This fails if the
+	 * partition never became runnable, which is expected. If it fails for
+	 * a runnable partition, the hypervisor refuses INSECURE_DIRTY below
+	 * with HV_STATUS_OPERATION_DENIED, and that failure is logged.
+	 */
+	ret = mshv_snp_set_isolation_property(
+		partition, HV_PARTITION_PROPERTY_ISOLATION_CONTROL,
+		isolation_control.as_uint64, &status);
 	if (ret)
 		return ret;
+	if (!hv_result_success(status))
+		pt_dbg(partition, "Isolation control not cleared: %s\n",
+		       hv_result_to_string(status));
 
-	ret = hv_call_set_partition_property(
-			partition->pt_id, HV_PARTITION_PROPERTY_ISOLATION_STATE,
-			HV_PARTITION_ISOLATION_INSECURE_DIRTY,
-			mshv_async_hvcall_handler, partition);
+	/*
+	 * The hypervisor allows INSECURE_DIRTY only from a secure state. A
+	 * partition that never became secure gets
+	 * HV_STATUS_INVALID_PARTITION_STATE, and it can be finalized as is.
+	 */
+	ret = mshv_snp_set_isolation_property(
+		partition, HV_PARTITION_PROPERTY_ISOLATION_STATE,
+		HV_PARTITION_ISOLATION_INSECURE_DIRTY, &status);
 	if (ret)
+		return ret;
+	if (hv_result(status) == HV_STATUS_INVALID_PARTITION_STATE) {
+		pt_dbg(partition, "Partition is not secure\n");
+		return 0;
+	}
+	if (!hv_result_success(status)) {
 		pt_err(partition,
-		       "Failed to set isolation state to INSECURE_DIRTY\n");
+		       "Failed to set isolation state to INSECURE_DIRTY: %s\n",
+		       hv_result_to_string(status));
+		return hv_result_to_errno(status);
+	}
 
-	return ret;
+	return 0;
 }
 #endif
 

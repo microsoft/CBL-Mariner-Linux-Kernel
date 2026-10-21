@@ -1294,19 +1294,20 @@ int hv_call_install_intercept(u64 partition_id, u32 access_type,
 	return ret;
 }
 
-int hv_call_set_partition_property(u64 partition_id, u64 property_code,
-				   u64 property_value,
-				   void (*completion_handler)(void *, u64 *),
-				   void *completion_data)
+/*
+ * Like hv_call_set_partition_property(), but returns the hypervisor status
+ * and does not log failures. Use it when some failures are expected.
+ * completion_handler must not be NULL.
+ */
+u64
+hv_call_set_partition_property_status(u64 partition_id, u64 property_code,
+				      u64 property_value,
+				      void (*completion_handler)(void *, u64 *),
+				      void *completion_data)
 {
 	u64 status;
 	unsigned long flags;
 	struct hv_input_set_partition_property *input;
-
-	if (!completion_handler) {
-		pr_err("%s: Missing completion handler\n", __func__);
-		return -EINVAL;
-	}
 
 	local_irq_save(flags);
 	input = *this_cpu_ptr(hyperv_pcpu_input_arg);
@@ -1321,6 +1322,26 @@ int hv_call_set_partition_property(u64 partition_id, u64 property_code,
 	if (unlikely(status == HV_STATUS_CALL_PENDING))
 		completion_handler(completion_data, &status);
 
+	return status;
+}
+
+int hv_call_set_partition_property(u64 partition_id, u64 property_code,
+				   u64 property_value,
+				   void (*completion_handler)(void *, u64 *),
+				   void *completion_data)
+{
+	u64 status;
+
+	if (!completion_handler) {
+		pr_err("%s: Missing completion handler\n", __func__);
+		return -EINVAL;
+	}
+
+	status = hv_call_set_partition_property_status(partition_id,
+						       property_code,
+						       property_value,
+						       completion_handler,
+						       completion_data);
 	if (!hv_result_success(status)) {
 		pr_err("%s: %s\n", __func__, hv_result_to_string(status));
 		return hv_result_to_errno(status);
