@@ -3199,13 +3199,17 @@ static void destroy_partition(struct mshv_partition *partition)
 						  hnode)
 				mshv_region_unmap(region);
 
+			/*
+			 * Isolation cleanup is best-effort. Finalization below
+			 * must succeed before guest backing can be released.
+			 * Pages denied host access remain pinned by
+			 * mshv_region_destroy().
+			 */
 			ret = destroy_snp_partition_state(partition);
-			if (ret) {
+			if (ret)
 				pt_err(partition,
-				       "Failed to destroy SNP state: %d\n",
+				       "Failed to destroy SNP state, continuing teardown: %d\n",
 				       ret);
-				return;
-			}
 		}
 #endif
 
@@ -3295,8 +3299,18 @@ static void destroy_partition(struct mshv_partition *partition)
 	}
 
 	/* Withdraw and free all pages we deposited */
-	hv_call_withdraw_memory(U64_MAX, NUMA_NO_NODE, partition->pt_id);
-	hv_call_delete_partition(partition->pt_id);
+	ret = hv_call_withdraw_memory(U64_MAX, NUMA_NO_NODE, partition->pt_id);
+	WARN(ret, "mshv: p%llu: Failed to withdraw partition memory: %d\n",
+	     partition->pt_id, ret);
+
+	/*
+	 * The hypervisor keeps the partition, and any SEV-SNP slot it uses,
+	 * until this succeeds.
+	 */
+	ret = hv_call_delete_partition(partition->pt_id);
+	WARN(ret,
+	     "mshv: p%llu: Failed to delete partition, hypervisor resources leaked: %d\n",
+	     partition->pt_id, ret);
 
 	mshv_free_routing_table(partition);
 	kfree_rcu(partition, pt_rcu);
