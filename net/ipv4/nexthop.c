@@ -42,6 +42,7 @@ static const struct nla_policy rtm_nh_policy_new[] = {
 
 static const struct nla_policy rtm_nh_policy_get[] = {
 	[NHA_ID]		= { .type = NLA_U32 },
+	[NHA_OP_FLAGS]		= NLA_POLICY_MAX(NLA_U32, 0),
 };
 
 static const struct nla_policy rtm_nh_policy_dump[] = {
