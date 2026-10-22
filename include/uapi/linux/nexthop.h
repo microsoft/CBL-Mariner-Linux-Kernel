@@ -65,6 +65,15 @@ enum {
 	/* nested; nexthop bucket attributes */
 	NHA_RES_BUCKET,
 
+	/* Reserve upstream IDs; these features are not backported. */
+	NHA_OP_FLAGS,
+	NHA_GROUP_STATS,
+	NHA_HW_STATS_ENABLE,
+	NHA_HW_STATS_USED,
+
+	/* be16; UDP destination port for an fdb nexthop (e.g. VXLAN) */
+	NHA_DST_PORT,
+
 	__NHA_MAX,
 };
 
