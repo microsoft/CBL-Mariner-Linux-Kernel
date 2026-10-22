@@ -562,6 +562,12 @@ ipv6_fdb_port_fcnal()
 		"id 80 via 2001:db8:91::2 scope link fdb dst_port 4790"
 	log_test $? 0 "Fdb nexthop with dst_port"
 
+	run_cmd "$IP -s nexthop get id 80"
+	log_test $? 2 "Fdb nexthop statistics remain unsupported"
+
+	run_cmd "$IP nexthop add id 81 via 2001:db8:91::2 dev veth1 dst_port 4790"
+	log_test $? 2 "Non-Fdb nexthop with dst_port"
+
 	run_cmd "$IP nexthop add id 81 fdb dst_port 4790"
 	log_test $? 2 "Fdb nexthop with dst_port but no gateway"
 
@@ -569,7 +575,7 @@ ipv6_fdb_port_fcnal()
 	log_test $? 2 "Fdb nexthop with dst_port 0"
 
 	run_cmd "$IP nexthop add id 82 via 2001:db8:91::2 fdb dst_port 4789"
-	run_cmd "$IP nexthop add id 83 via 2001:db8:91::3 fdb dst_port 5789"
+	run_cmd "$IP nexthop add id 83 via 2001:db8:91::2 fdb dst_port 5789"
 	run_cmd "$IP nexthop add id 106 group 82/83 fdb"
 	check_nexthop "id 106" "id 106 group 82/83 fdb"
 	log_test $? 0 "Fdb nexthop group with legs differing in dst_port"
@@ -692,6 +698,12 @@ ipv4_fdb_port_fcnal()
 		"id 30 via 172.16.1.2 scope link fdb dst_port 4790"
 	log_test $? 0 "Fdb nexthop with dst_port"
 
+	run_cmd "$IP -s nexthop get id 30"
+	log_test $? 2 "Fdb nexthop statistics remain unsupported"
+
+	run_cmd "$IP nexthop add id 31 via 172.16.1.2 dev veth1 dst_port 4790"
+	log_test $? 2 "Non-Fdb nexthop with dst_port"
+
 	run_cmd "$IP nexthop add id 31 fdb dst_port 4790"
 	log_test $? 2 "Fdb nexthop with dst_port but no gateway"
 
@@ -699,7 +711,7 @@ ipv4_fdb_port_fcnal()
 	log_test $? 2 "Fdb nexthop with dst_port 0"
 
 	run_cmd "$IP nexthop add id 32 via 172.16.1.2 fdb dst_port 4789"
-	run_cmd "$IP nexthop add id 33 via 172.16.1.3 fdb dst_port 5789"
+	run_cmd "$IP nexthop add id 33 via 172.16.1.2 fdb dst_port 5789"
 	run_cmd "$IP nexthop add id 105 group 32/33 fdb"
 	check_nexthop "id 105" "id 105 group 32/33 fdb"
 	log_test $? 0 "Fdb nexthop group with legs differing in dst_port"

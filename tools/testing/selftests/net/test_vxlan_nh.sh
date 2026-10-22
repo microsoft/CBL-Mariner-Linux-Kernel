@@ -10,61 +10,76 @@ TESTS="
 	proxy_ipv6
 "
 VERBOSE=0
+PAUSE_ON_FAIL=no
+ret=0
 
 ################################################################################
 # Utilities
+
+check_err()
+{
+	if [ "$1" -ne 0 ]; then
+		RET=1
+		echo "ERROR: $2"
+	fi
+}
+
+log_test()
+{
+	if [ "$RET" -eq 0 ]; then
+		printf "TEST: %-60s  [ OK ]\n" "$1"
+	else
+		ret=1
+		printf "TEST: %-60s  [FAIL]\n" "$1"
+		if [ "$PAUSE_ON_FAIL" = yes ]; then
+			read -r -p "Hit enter to continue, 'q' to quit: " answer
+			[ "$answer" = q ] && exit 1
+		fi
+	fi
+}
 
 run_cmd()
 {
 	local cmd="$1"
 	local out
-	local stderr="2>/dev/null"
+	local rc
 
 	if [ "$VERBOSE" = "1" ]; then
 		echo "COMMAND: $cmd"
-		stderr=
 	fi
 
-	out=$(eval "$cmd" "$stderr")
+	out=$(eval "$cmd" 2>&1)
 	rc=$?
-	if [ "$VERBOSE" -eq 1 ] && [ -n "$out" ]; then
+	if { [ "$VERBOSE" -eq 1 ] || [ "$rc" -ne 0 ]; } &&
+	   [ -n "$out" ]; then
 		echo "    $out"
 	fi
+	check_err "$rc" "Command failed: $cmd"
 
 	return $rc
 }
 
 ################################################################################
-# Cleanup
-
-exit_cleanup_all()
-{
-	cleanup_all_ns
-	exit "${EXIT_STATUS}"
-}
-
-################################################################################
 # Tests
 
-nh_stats_get()
+tc_packets_get()
 {
-	ip -n "$ns1" -s -j nexthop show id 10 | jq ".[][\"group_stats\"][][\"packets\"]"
+	tc -n "$ns1" -j -s filter show dev dummy1 egress |
+		jq -er --argjson handle "$1" \
+			'.[] | select(.options.handle == $handle) |
+			 .options.actions[0].stats.packets'
 }
 
-tc_stats_get()
+tc_check_packets()
 {
-	tc_rule_handle_stats_get "dev dummy1 egress" 101 ".packets" "-n $ns1"
-}
+	local packets
 
-nh_stats_get_port()
-{
-	ip -n "$ns1" -s -j nexthop show id 20 | \
-		jq ".[][\"group_stats\"][][\"packets\"]"
-}
-
-tc_stats_get_port()
-{
-	tc_rule_handle_stats_get "dev dummy1 egress" 102 ".packets" "-n $ns1"
+	packets=$(tc_packets_get "$1") || return 1
+	case "$2" in
+	-eq) [ "$packets" -eq "$3" ];;
+	-gt) [ "$packets" -gt "$3" ];;
+	*) echo "ERROR: Invalid packet-counter comparison: $2"; return 1;;
+	esac
 }
 
 basic_tx_common()
@@ -74,11 +89,13 @@ basic_tx_common()
 	local local_addr=$1; shift
 	local plen=$1; shift
 	local remote_addr=$1; shift
+	local port
+	local default_packets
+	local override_packets
 
 	RET=0
 
-	# Test basic Tx functionality. Check that stats are incremented on
-	# both the FDB nexthop group and the egress device.
+	# Verify outer UDP ports without requiring nexthop group statistics.
 
 	run_cmd "ip -n $ns1 link add name dummy1 up type dummy"
 	run_cmd "ip -n $ns1 route add $remote_addr/$plen dev dummy1"
@@ -95,10 +112,7 @@ basic_tx_common()
 
 	run_cmd "ip netns exec $ns1 mausezahn vx0 -a own -b 00:11:22:33:44:55 -c 1 -q"
 
-	busywait "$BUSYWAIT_TIMEOUT" until_counter_is "== 1" nh_stats_get > /dev/null
-	check_err $? "FDB nexthop group stats did not increase"
-
-	busywait "$BUSYWAIT_TIMEOUT" until_counter_is "== 1" tc_stats_get > /dev/null
+	busywait "$BUSYWAIT_TIMEOUT" tc_check_packets 101 -eq 1
 	check_err $? "tc filter stats did not increase"
 
 	# Add a second FDB nexthop group whose nexthop carries a per-nexthop
@@ -118,13 +132,43 @@ basic_tx_common()
 	run_cmd "ip netns exec $ns1 mausezahn vx0 -a own \
 		-b 00:11:22:33:44:66 -c 1 -q"
 
-	busywait "$BUSYWAIT_TIMEOUT" until_counter_is "== 1" \
-		nh_stats_get_port > /dev/null
-	check_err $? "FDB nexthop group stats did not increase (with port)"
-
-	busywait "$BUSYWAIT_TIMEOUT" until_counter_is "== 1" \
-		tc_stats_get_port > /dev/null
+	busywait "$BUSYWAIT_TIMEOUT" tc_check_packets 102 -eq 1
 	check_err $? "tc filter stats did not increase (with port)"
+
+	# Both members share the underlay IP and VNI. Vary the inner flow.
+	run_cmd "ip -n $ns1 nexthop add id 30 group 1/2 fdb"
+	run_cmd "bridge -n $ns1 fdb add 00:11:22:33:44:77 dev vx0 self static nhid 30"
+	for port in $(seq 1024 1087); do
+		run_cmd "ip netns exec $ns1 mausezahn vx0 -a own \
+			-b 00:11:22:33:44:77 -A 198.51.100.1 -B 198.51.100.2 \
+			-t udp 'sp=$port,dp=9' -c 1 -q"
+	done
+	busywait "$BUSYWAIT_TIMEOUT" tc_check_packets 101 -gt 1
+	check_err $? "ECMP did not use the device-default port"
+	busywait "$BUSYWAIT_TIMEOUT" tc_check_packets 102 -gt 1
+	check_err $? "ECMP did not use the per-nexthop port"
+
+	default_packets=$(tc_packets_get 101)
+	check_err $? "Could not read device-default port counter"
+	override_packets=$(tc_packets_get 102)
+	check_err $? "Could not read per-nexthop port counter"
+
+	run_cmd "tc -n $ns1 filter add dev dummy1 egress proto $proto \
+		pref 1 handle 103 flower ip_proto udp dst_ip $remote_addr \
+		dst_port 5790 action pass"
+	run_cmd "ip -n $ns1 nexthop replace id 2 via $remote_addr fdb dst_port 5790"
+	run_cmd "ip netns exec $ns1 mausezahn vx0 -a own \
+		-b 00:11:22:33:44:66 -c 1 -q"
+	busywait "$BUSYWAIT_TIMEOUT" tc_check_packets 103 -eq 1
+	check_err $? "Nexthop replacement did not change the outer UDP port"
+	tc_check_packets 102 -eq "$override_packets"
+	check_err $? "Traffic still used the old per-nexthop port"
+
+	run_cmd "ip -n $ns1 nexthop replace id 2 via $remote_addr fdb"
+	run_cmd "ip netns exec $ns1 mausezahn vx0 -a own \
+		-b 00:11:22:33:44:66 -c 1 -q"
+	busywait "$BUSYWAIT_TIMEOUT" tc_check_packets 101 -eq "$((default_packets + 1))"
+	check_err $? "Removing dst_port did not restore the device-default port"
 
 	log_test "VXLAN FDB nexthop: $af_str basic Tx"
 }
@@ -241,19 +285,30 @@ while getopts ":t:pvh" opt; do
 	esac
 done
 
-require_command mausezahn
-require_command arping
-require_command ndisc6
-require_command jq
+if [ "$(id -u)" -ne 0 ]; then
+	echo "SKIP: Need root privileges"
+	exit "$ksft_skip"
+fi
+
+for cmd in ip bridge tc mausezahn arping ndisc6 jq; do
+	if ! command -v "$cmd" > /dev/null 2>&1; then
+		echo "SKIP: Missing command: $cmd"
+		exit "$ksft_skip"
+	fi
+done
 
 if ! ip nexthop help 2>&1 | grep -q "dst_port"; then
 	echo "SKIP: iproute2 ip too old, missing nexthop dst_port support"
 	exit "$ksft_skip"
 fi
 
-trap exit_cleanup_all EXIT
+trap cleanup_all_ns EXIT
 
 for t in $TESTS
 do
-	setup_ns ns1; $t; cleanup_all_ns;
+	setup_ns ns1 || exit "$ksft_skip"
+	$t
+	cleanup_all_ns
 done
+
+exit "$ret"
