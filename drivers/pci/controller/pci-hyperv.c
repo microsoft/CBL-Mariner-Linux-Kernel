@@ -763,16 +763,17 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 		 * when the interrupt is re-targeted or torn down.
 		 *
 		 * This is also the re-target point.  The core calls us from
-		 * __irq_move_irq() with the interrupt masked once the new
-		 * (CPU, vector) has been assigned, so if it changed the vmbus
-		 * interrupt is re-composed for it first -- PCI_CREATE_INTERRUPT
-		 * carries both, so the device would otherwise keep signalling
-		 * the ones it was created with.  x86 vectors are allocated per
-		 * CPU, so a move to another CPU can keep the same vector
-		 * number: the vector alone does not identify the route.
+		 * __irq_move_irq() once the new (CPU, vector) has been
+		 * assigned, so if it changed the vmbus interrupt is re-composed
+		 * for it first -- PCI_CREATE_INTERRUPT carries both, so the
+		 * device would otherwise keep signalling the ones it was
+		 * created with.  x86 vectors are allocated per CPU, so a move
+		 * to another CPU can keep the same vector number: the vector
+		 * alone does not identify the route.
 		 */
 		struct hv_msi_int_entry *ie = data->chip_data;
 		unsigned int vec = hv_msi_get_int_vector(data);
+		struct irq_data *msi_data = NULL;
 		unsigned int cpu;
 
 		/*
@@ -794,23 +795,42 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 		    (ie->mapped_cpu != cpu || ie->mapped_vector != vec)) {
 			struct msi_msg msg;
 
+			/*
+			 * This chip is the parent of the PCI/MSI device domain,
+			 * which owns the device's MSI message and mask, so
+			 * both are reached through the top-level irq_data.
+			 *
+			 * The core's mask does not reach the device: the device
+			 * domain masks through this chip
+			 * (MSI_FLAG_PCI_MSI_MASK_PARENT), and the x86 vector
+			 * domain below has no mask.  Mask the device across the
+			 * re-target, so that it signals neither the old message
+			 * once that has been torn down nor the new one before
+			 * it is mapped.  An interrupt raised meanwhile stays
+			 * pending in the device until it is unmasked.
+			 */
+			msi_data = irq_desc_get_irq_data(irq_data_to_desc(data));
+			pci_msi_mask_irq(msi_data);
+
 			hv_compose_msi_msg(data, &msg);
 
 			ie = data->chip_data;
 			if (!ie)
-				return;
+				goto unmask;
 
-			if (data->chip->irq_write_msi_msg)
-				data->chip->irq_write_msi_msg(data, &msg);
+			msi_data->chip->irq_write_msi_msg(msi_data, &msg);
 		}
 
 		if (hv_map_msi_interrupt(data, &ie->hv_entry)) {
 			memset(&ie->hv_entry, 0, sizeof(ie->hv_entry));
 			ie->mapped_vector = 0;
-			return;
+		} else {
+			ie->mapped_cpu = cpu;
+			ie->mapped_vector = vec;
 		}
-		ie->mapped_cpu = cpu;
-		ie->mapped_vector = vec;
+unmask:
+		if (msi_data)
+			pci_msi_unmask_irq(msi_data);
 	} else {
 		hv_irq_retarget_interrupt(data);
 	}
