@@ -17,7 +17,13 @@
 
 #include "mshv_root.h"
 
+/* Hypervisor base pages per large page (2 MiB / 4 KiB) */
+#define HV_PAGES_PER_LARGE_PAGE	(SZ_2M / HV_HYP_PAGE_SIZE)
+
 #define MSHV_MAP_FAULT_IN_PAGES				PTRS_PER_PMD
+
+typedef int (*gfn_handler_t)(struct mshv_mem_region *region,
+			      u64 gfn, u64 count, u32 flags);
 
 /**
  * mshv_chunk_stride - Compute stride for mapping guest memory
@@ -324,13 +330,54 @@ release_pages:
 	return ret < 0 ? ret : -ENOMEM;
 }
 
-int mshv_region_unmap(struct mshv_mem_region *region)
+/*
+ * Split a GFN range into head (unaligned), large-page-aligned middle,
+ * and tail, invoking @fn for each non-empty piece. Ranges without a
+ * large-page-aligned middle are processed in one call.
+ */
+static int mshv_region_for_each_gfn_chunk(struct mshv_mem_region *region,
+					  u64 gfn, u64 nr_pages,
+					  u32 base_flags, u32 large_flag,
+					  gfn_handler_t fn)
 {
-	const u64 large_pages =
-		1ULL << (HV_HYP_LARGE_PAGE_SHIFT - HV_HYP_PAGE_SHIFT);
-	u64 gfn = region->start_gfn, remaining = region->nr_pages;
+	u64 head, aligned, tail;
 	int ret;
 
+	head = min(ALIGN(gfn, HV_PAGES_PER_LARGE_PAGE) - gfn, nr_pages);
+	aligned = ALIGN_DOWN(nr_pages - head, HV_PAGES_PER_LARGE_PAGE);
+	tail = nr_pages - head - aligned;
+
+	if (!aligned)
+		return nr_pages ? fn(region, gfn, nr_pages, base_flags) : 0;
+
+	if (head) {
+		ret = fn(region, gfn, head, base_flags);
+		if (ret)
+			return ret;
+	}
+	if (aligned) {
+		ret = fn(region, gfn + head, aligned,
+			 base_flags | large_flag);
+		if (ret)
+			return ret;
+	}
+	if (tail) {
+		ret = fn(region, gfn + head + aligned, tail, base_flags);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int mshv_unmap_gfns(struct mshv_mem_region *region,
+			   u64 gfn, u64 count, u32 flags)
+{
+	return hv_call_unmap_gpa_pages(region->partition->pt_id,
+				       gfn, count, flags);
+}
+
+int mshv_region_unmap(struct mshv_mem_region *region)
+{
 	/* Partition finalization already revoked its mappings. */
 	if (!region->partition->pt_initialized)
 		return 0;
@@ -339,27 +386,10 @@ int mshv_region_unmap(struct mshv_mem_region *region)
 	 * NULL page entries can still have no-access GPA mappings. Unmap the
 	 * entire range, including MMIO mappings with no struct page entries.
 	 */
-	while (remaining) {
-		u64 count;
-		u32 flags = 0;
-
-		if (IS_ALIGNED(gfn, large_pages) && remaining >= large_pages) {
-			count = round_down(remaining, large_pages);
-			flags = HV_UNMAP_GPA_LARGE_PAGE;
-		} else {
-			count = min(remaining,
-				    large_pages - (gfn & (large_pages - 1)));
-			if (remaining - count < large_pages)
-				count = remaining;
-		}
-		ret = hv_call_unmap_gpa_pages(region->partition->pt_id,
-					     gfn, count, flags);
-		if (ret)
-			return ret;
-		gfn += count;
-		remaining -= count;
-	}
-	return 0;
+	return mshv_region_for_each_gfn_chunk(region, region->start_gfn,
+					      region->nr_pages,
+					      0, HV_UNMAP_GPA_LARGE_PAGE,
+					      mshv_unmap_gfns);
 }
 
 static void mshv_region_destroy(struct kref *ref)
@@ -506,29 +536,26 @@ static int mshv_region_range_fault(struct mshv_mem_region *region,
 					   true);
 }
 
+static int mshv_map_no_access_gfns(struct mshv_mem_region *region,
+				   u64 gfn, u64 count, u32 flags)
+{
+	return hv_call_map_gpa_pages(region->partition->pt_id,
+				     gfn, count, flags, NULL);
+}
+
+static int mshv_region_map_no_access_range(struct mshv_mem_region *region,
+					   u64 page_offset, u64 page_count)
+{
+	return mshv_region_for_each_gfn_chunk(region,
+			region->start_gfn + page_offset, page_count,
+			HV_MAP_GPA_NO_ACCESS, HV_MAP_GPA_LARGE_PAGE,
+			mshv_map_no_access_gfns);
+}
+
 /* No-access mappings have no backing pages, so only GFN alignment matters */
 int mshv_region_map_no_access(struct mshv_mem_region *region)
 {
-	u64 pt_id = region->partition->pt_id;
-	u64 gfn = region->start_gfn;
-	u64 head = min(region->nr_pages, ALIGN(gfn, PTRS_PER_PMD) - gfn);
-	u64 body = ALIGN_DOWN(region->nr_pages - head, PTRS_PER_PMD);
-	u64 tail = region->nr_pages - head - body;
-	int ret;
-
-	ret = hv_call_map_gpa_pages(pt_id, gfn, head,
-				    HV_MAP_GPA_NO_ACCESS, NULL);
-	if (ret)
-		return ret;
-
-	ret = hv_call_map_gpa_pages(pt_id, gfn + head, body,
-				    HV_MAP_GPA_NO_ACCESS |
-				    HV_MAP_GPA_LARGE_PAGE, NULL);
-	if (ret)
-		return ret;
-
-	return hv_call_map_gpa_pages(pt_id, gfn + head + body, tail,
-				     HV_MAP_GPA_NO_ACCESS, NULL);
+	return mshv_region_map_no_access_range(region, 0, region->nr_pages);
 }
 
 /*
@@ -609,8 +636,7 @@ static bool mshv_region_interval_invalidate(struct mmu_interval_notifier *mni,
 
 	mmu_interval_set_seq(mni, cur_seq);
 
-	ret = mshv_region_remap_pages(region, HV_MAP_GPA_NO_ACCESS,
-				      page_offset, page_count);
+	ret = mshv_region_map_no_access_range(region, page_offset, page_count);
 	if (ret)
 		goto out_unlock;
 
