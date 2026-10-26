@@ -25,6 +25,10 @@
 typedef int (*gfn_handler_t)(struct mshv_mem_region *region,
 			      u64 gfn, u64 count, u32 flags);
 
+typedef int (*page_handler_t)(struct mshv_mem_region *region, u32 flags,
+			      u64 page_offset, u64 page_count,
+			      struct page **pages, bool huge_page);
+
 /**
  * mshv_chunk_stride - Compute stride for mapping guest memory
  * @page      : The page to check for huge page backing
@@ -65,13 +69,13 @@ static unsigned int mshv_chunk_stride(struct page *page, u64 gfn,
  * @flags      : Flags to pass to the handler.
  * @page_offset: Offset into the region's pages array to start processing.
  * @page_count : Number of pages to process.
+ * @pages      : Pointer to the pages array starting at @page_offset.
  * @handler    : Callback function to handle the chunk.
  *
- * This function scans the region's pages starting from @page_offset,
- * checking for contiguous present pages of the same size (normal or huge).
- * It invokes @handler for the chunk of contiguous pages found. Returns the
- * number of pages handled, or a negative error code if the first page is
- * not present or the handler fails.
+ * This function scans @pages, checking for contiguous present pages of the
+ * same size (normal or huge). It invokes @handler for the chunk of
+ * contiguous pages found. Returns the number of pages handled, or a
+ * negative error code if the first page is not present or the handler fails.
  *
  * Note: The @handler callback must be able to handle both normal and huge
  * pages.
@@ -81,11 +85,8 @@ static unsigned int mshv_chunk_stride(struct page *page, u64 gfn,
 static long mshv_region_process_chunk(struct mshv_mem_region *region,
 				      u32 flags,
 				      u64 page_offset, u64 page_count,
-				      int (*handler)(struct mshv_mem_region *region,
-						     u32 flags,
-						     u64 page_offset,
-						     u64 page_count,
-						     bool huge_page))
+				      struct page **pages,
+				      page_handler_t handler)
 {
 	u64 gfn = region->start_gfn + page_offset;
 	u64 count;
@@ -93,7 +94,7 @@ static long mshv_region_process_chunk(struct mshv_mem_region *region,
 	unsigned int stride;
 	int ret;
 
-	page = region->mreg_pages[page_offset];
+	page = pages[0];
 	if (!page)
 		return -EINVAL;
 
@@ -101,7 +102,7 @@ static long mshv_region_process_chunk(struct mshv_mem_region *region,
 
 	/* Start at stride since the first stride is validated */
 	for (count = stride; count < page_count; count += stride) {
-		page = region->mreg_pages[page_offset + count];
+		page = pages[count];
 
 		/* Break if current page is not present */
 		if (!page)
@@ -113,7 +114,7 @@ static long mshv_region_process_chunk(struct mshv_mem_region *region,
 			break;
 	}
 
-	ret = handler(region, flags, page_offset, count, stride > 1);
+	ret = handler(region, flags, page_offset, count, pages, stride > 1);
 	if (ret)
 		return ret;
 
@@ -127,12 +128,13 @@ static long mshv_region_process_chunk(struct mshv_mem_region *region,
  * @flags      : Flags to pass to the handler.
  * @page_offset: Offset into the region's pages array to start processing.
  * @page_count : Number of pages to process.
+ * @pages      : Pointer to the pages array starting at @page_offset.
  * @handler    : Callback function to handle each chunk of contiguous
  *               pages.
  *
- * Iterates over the specified range of pages in @region, skipping
- * non-present pages. For each contiguous chunk of present pages, invokes
- * @handler via mshv_region_process_chunk.
+ * Iterates over the specified range of pages, skipping non-present pages.
+ * For each contiguous chunk of present pages, invokes @handler via
+ * mshv_region_process_chunk.
  *
  * Note: The @handler callback must be able to handle both normal and huge
  * pages.
@@ -142,11 +144,8 @@ static long mshv_region_process_chunk(struct mshv_mem_region *region,
 static int mshv_region_process_range(struct mshv_mem_region *region,
 				     u32 flags,
 				     u64 page_offset, u64 page_count,
-				     int (*handler)(struct mshv_mem_region *region,
-						    u32 flags,
-						    u64 page_offset,
-						    u64 page_count,
-						    bool huge_page))
+				     struct page **pages,
+				     page_handler_t handler)
 {
 	long ret;
 
@@ -155,21 +154,24 @@ static int mshv_region_process_range(struct mshv_mem_region *region,
 
 	while (page_count) {
 		/* Skip non-present pages */
-		if (!region->mreg_pages[page_offset]) {
+		if (!*pages) {
 			page_offset++;
 			page_count--;
+			pages++;
 			continue;
 		}
 
 		ret = mshv_region_process_chunk(region, flags,
 						page_offset,
 						page_count,
+						pages,
 						handler);
 		if (ret < 0)
 			return ret;
 
 		page_offset += ret;
 		page_count -= ret;
+		pages += ret;
 	}
 
 	return 0;
@@ -201,14 +203,14 @@ struct mshv_mem_region *mshv_region_create(u64 guest_pfn, u64 nr_pages,
 static int mshv_region_chunk_share(struct mshv_mem_region *region,
 				   u32 flags,
 				   u64 page_offset, u64 page_count,
+				   struct page **pages,
 				   bool huge_page)
 {
 	if (huge_page)
 		flags |= HV_MODIFY_SPA_PAGE_HOST_ACCESS_LARGE_PAGE;
 
 	return hv_call_modify_spa_host_access(region->partition->pt_id,
-					      region->mreg_pages + page_offset,
-					      page_count,
+					      pages, page_count,
 					      HV_MAP_GPA_READABLE |
 					      HV_MAP_GPA_WRITABLE,
 					      flags, true);
@@ -220,20 +222,21 @@ int mshv_region_share(struct mshv_mem_region *region)
 
 	return mshv_region_process_range(region, flags,
 					 0, region->nr_pages,
+					 region->mreg_pages,
 					 mshv_region_chunk_share);
 }
 
 static int mshv_region_chunk_unshare(struct mshv_mem_region *region,
 				     u32 flags,
 				     u64 page_offset, u64 page_count,
+				     struct page **pages,
 				     bool huge_page)
 {
 	if (huge_page)
 		flags |= HV_MODIFY_SPA_PAGE_HOST_ACCESS_LARGE_PAGE;
 
 	return hv_call_modify_spa_host_access(region->partition->pt_id,
-					      region->mreg_pages + page_offset,
-					      page_count, 0,
+					      pages, page_count, 0,
 					      flags, false);
 }
 
@@ -243,12 +246,14 @@ int mshv_region_unshare(struct mshv_mem_region *region)
 
 	return mshv_region_process_range(region, flags,
 					 0, region->nr_pages,
+					 region->mreg_pages,
 					 mshv_region_chunk_unshare);
 }
 
 static int mshv_region_chunk_remap(struct mshv_mem_region *region,
 				   u32 flags,
 				   u64 page_offset, u64 page_count,
+				   struct page **pages,
 				   bool huge_page)
 {
 	if (huge_page)
@@ -257,15 +262,17 @@ static int mshv_region_chunk_remap(struct mshv_mem_region *region,
 	return hv_call_map_gpa_pages(region->partition->pt_id,
 				     region->start_gfn + page_offset,
 				     page_count, flags,
-				     region->mreg_pages + page_offset);
+				     pages);
 }
 
 static int mshv_region_remap_pages(struct mshv_mem_region *region,
 				   u32 map_flags,
-				   u64 page_offset, u64 page_count)
+				   u64 page_offset, u64 page_count,
+				   struct page **pages)
 {
 	return mshv_region_process_range(region, map_flags,
 					 page_offset, page_count,
+					 pages,
 					 mshv_region_chunk_remap);
 }
 
@@ -274,7 +281,8 @@ int mshv_region_map(struct mshv_mem_region *region)
 	u32 map_flags = region->hv_map_flags;
 
 	return mshv_region_remap_pages(region, map_flags,
-				       0, region->nr_pages);
+				       0, region->nr_pages,
+				       region->mreg_pages);
 }
 
 static void mshv_region_invalidate_pages(struct mshv_mem_region *region,
@@ -521,7 +529,8 @@ static int mshv_region_collect_and_map(struct mshv_mem_region *region,
 	}
 
 	ret = mshv_region_remap_pages(region, region->hv_map_flags,
-				      page_offset, page_count);
+				      page_offset, page_count,
+				      region->mreg_pages + page_offset);
 
 	mutex_unlock(&region->mreg_mutex);
 out:
