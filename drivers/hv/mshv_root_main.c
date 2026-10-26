@@ -178,6 +178,35 @@ static bool mshv_passthru_hvcall_allowed(u16 code, u64 pt_id)
 	return false;
 }
 
+static bool mshv_passthru_hcall_suspend_regs(struct mshv_partition *part,
+					     struct mshv_root_hvcall *argp,
+					     void *input)
+{
+	int i;
+	struct hv_input_set_vp_registers *vp_regs = input;
+
+	if (argp->code != HVCALL_SET_VP_REGISTERS)
+		return false;
+
+	if (argp->in_sz < sizeof(*vp_regs) ||
+	    argp->reps > (argp->in_sz - sizeof(*vp_regs)) /
+						sizeof(vp_regs->elements[0]))
+		return true;
+
+	for (i = 0; i < argp->reps; i++) {
+		struct hv_register_assoc *p = &vp_regs->elements[i];
+
+		if (p->name == HV_REGISTER_EXPLICIT_SUSPEND ||
+		    p->name == HV_REGISTER_INTERCEPT_SUSPEND) {
+			pt_err(part, "Not allowed to set suspend registers\n");
+
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static int mshv_ioctl_passthru_hvcall(struct mshv_partition *partition,
 				      bool partition_locked,
 				      void __user *user_args)
@@ -230,6 +259,11 @@ static int mshv_ioctl_passthru_hvcall(struct mshv_partition *partition,
 	if (copy_from_user(input_pg, (void __user *)args.in_ptr,
 			   args.in_sz)) {
 		ret = -EFAULT;
+		goto free_pages_out;
+	}
+
+	if (mshv_passthru_hcall_suspend_regs(partition, &args, input_pg)) {
+		ret = -EINVAL;
 		goto free_pages_out;
 	}
 
@@ -307,117 +341,205 @@ static int mshv_set_vp_registers(u32 vp_index, u64 partition_id, u16 count,
 }
 
 /*
- * Explicit guest vCPU suspend is asynchronous by nature (as it is requested by
- * dom0 vCPU for guest vCPU) and thus it can race with "intercept" suspend,
- * done by the hypervisor.
- * "Intercept" suspend leads to asynchronous message delivery to dom0 which
- * should be awaited to keep the VP loop consistent (i.e. no message pending
- * upon VP resume).
- * VP intercept suspend can't be done when the VP is explicitly suspended
- * already, and thus can be only two possible race scenarios:
- *   1. implicit suspend bit set -> explicit suspend bit set -> message sent
- *   2. implicit suspend bit set -> message sent -> explicit suspend bit set
- * Checking for implicit suspend bit set after explicit suspend request has
- * succeeded in either case allows us to reliably identify, if there is a
- * message to receive and deliver to VMM.
+ * Suspending a vp for EINTR usually happens when a VM is being paused for
+ * save/restore, live migration, etc. But it could happen for other reasons
+ * also. For root scheduler, both HV_DISPATCH_VP_FLAG_CLEAR_INTERCEPT_SUSPEND
+ * or clear via suspend register can be used for clearing intercept_suspend.
  */
-static int
-mshv_suspend_vp(const struct mshv_vp *vp, bool *message_in_flight)
+static int mshv_vp_suspend_for_eintr(struct mshv_vp *vp)
+{
+	struct hv_register_assoc reg_assoc[2] = {0};
+	int rc = 0, count = 0;
+
+	if (!vp->run.flags.explicit_suspend) {
+		reg_assoc[count].name = HV_REGISTER_EXPLICIT_SUSPEND;
+		reg_assoc[count].value.explicit_suspend.suspended = 1;
+		count++;
+	}
+
+	/* Prior to eintr, any intercept_suspend is flushed, so safe to clear */
+	if (vp->run.flags.intercept_suspend) {
+		reg_assoc[count].name = HV_REGISTER_INTERCEPT_SUSPEND;
+		reg_assoc[count].value.intercept_suspend.suspended = 0;
+		count++;
+	}
+
+	if (count) {
+		rc = mshv_set_vp_registers(vp->vp_index,
+					   vp->vp_partition->pt_id,
+					   count, reg_assoc);
+		if (rc == 0) {
+			vp->run.flags.intercept_suspend = 0;
+			vp->run.flags.explicit_suspend = 1;
+		}
+	}
+
+	return rc;
+}
+
+static int mshv_vp_set_explicit_suspend(struct mshv_vp *vp)
 {
 	struct hv_register_assoc explicit_suspend = {
-		.name = HV_REGISTER_EXPLICIT_SUSPEND
+		.name = HV_REGISTER_EXPLICIT_SUSPEND,
+		.value.explicit_suspend.suspended = 1,
 	};
-	struct hv_register_assoc intercept_suspend = {
-		.name = HV_REGISTER_INTERCEPT_SUSPEND
-	};
-	union hv_explicit_suspend_register *es =
-		&explicit_suspend.value.explicit_suspend;
-	union hv_intercept_suspend_register *is =
-		&intercept_suspend.value.intercept_suspend;
 	int ret;
-
-	es->suspended = 1;
 
 	ret = mshv_set_vp_registers(vp->vp_index, vp->vp_partition->pt_id,
 				    1, &explicit_suspend);
-	if (ret) {
+	if (ret)
 		vp_err(vp, "Failed to explicitly suspend vCPU\n");
-		return ret;
-	}
+	else
+		vp->run.flags.explicit_suspend = 1;
+
+	return ret;
+}
+
+static int mshv_vp_clear_explicit_suspend(struct mshv_vp *vp)
+{
+	struct hv_register_assoc explicit_suspend = {
+		.name = HV_REGISTER_EXPLICIT_SUSPEND,
+		.value.explicit_suspend.suspended = 0,
+	};
+	int ret;
+
+	ret = mshv_set_vp_registers(vp->vp_index, vp->vp_partition->pt_id,
+				    1, &explicit_suspend);
+
+	trace_mshv_vp_clear_explicit_suspend(vp->vp_partition->pt_id,
+					     vp->vp_index, ret);
+
+	if (ret)
+		vp_err(vp, "Failed to unsuspend\n");
+	else
+		vp->run.flags.explicit_suspend = 0;
+
+	return ret;
+}
+
+/*
+ * Hyp sets intercept_suspend in vp register when there is a message, check
+ * if there is a new message using that.
+ *
+ * Returns: 0 : success. Also, set vp->run.flags.intercept_suspend if there is
+ *		a message on the way, clear it otherwise.
+ *	-errno: hard error
+ */
+static int mshv_vp_check_hyp_msg(struct mshv_vp *vp)
+{
+	struct hv_register_assoc reg_isusp = {
+		.name = HV_REGISTER_INTERCEPT_SUSPEND
+	};
+	int ret;
 
 	ret = mshv_get_vp_registers(vp->vp_index, vp->vp_partition->pt_id,
-				    1, &intercept_suspend);
+				    1, &reg_isusp);
 	if (ret) {
 		vp_err(vp, "Failed to get intercept suspend state\n");
 		return ret;
 	}
 
-	*message_in_flight = is->suspended;
-
+	vp->run.flags.intercept_suspend =
+				!!reg_isusp.value.intercept_suspend.suspended;
 	return 0;
 }
 
+static int mshv_vp_clr_suspend_regs(struct mshv_vp *vp)
+{
+	struct hv_register_assoc reg_assoc[2] = {0};
+	int rc = 0, count = 0;
+
+	/* intercept_suspend must be before explicit_suspend. This because as
+	 * soon as explicit_suspend is cleared, hypervisor could deliver and
+	 * set intercept_suspend which we would then inadvertedly clear if it
+	 * was after.
+	 */
+
+	if (vp->run.flags.intercept_suspend) {
+		reg_assoc[count].name = HV_REGISTER_INTERCEPT_SUSPEND;
+		reg_assoc[count].value.intercept_suspend.suspended = 0;
+		count++;
+	}
+
+	if (vp->run.flags.explicit_suspend) {
+		reg_assoc[count].name = HV_REGISTER_EXPLICIT_SUSPEND;
+		reg_assoc[count].value.explicit_suspend.suspended = 0;
+		count++;
+	}
+
+	if (count) {
+		rc = mshv_set_vp_registers(vp->vp_index,
+					   vp->vp_partition->pt_id,
+					   count, reg_assoc);
+		if (rc == 0) {
+			vp->run.flags.intercept_suspend = 0;
+			vp->run.flags.explicit_suspend = 0;
+		}
+	}
+
+	return rc;
+}
+
 /*
- * This function is used when VPs are scheduled by the hypervisor's
- * scheduler.
+ * Run a vcpu when using hypervisor scheduler (core or classic)
  *
- * Caller has to make sure the registers contain cleared
- * HV_REGISTER_INTERCEPT_SUSPEND and HV_REGISTER_EXPLICIT_SUSPEND registers
- * exactly in this order (the hypervisor clears them sequentially) to avoid
- * potential invalid clearing a newly arrived HV_REGISTER_INTERCEPT_SUSPEND
- * after VP is released from HV_REGISTER_EXPLICIT_SUSPEND in case of the
- * opposite order.
+ * Returns:	0 : intercept_suspend || vp_eintr_pending || both
+ *	   -errno : hard error.
  */
 static long mshv_run_vp_with_hyp_scheduler(struct mshv_vp *vp)
 {
 	long ret;
-	struct hv_register_assoc suspend_regs[2] = {
-			{ .name = HV_REGISTER_INTERCEPT_SUSPEND },
-			{ .name = HV_REGISTER_EXPLICIT_SUSPEND }
-	};
-	size_t count = ARRAY_SIZE(suspend_regs);
 
-	/* Resume VP execution */
-	ret = mshv_set_vp_registers(vp->vp_index, vp->vp_partition->pt_id,
-				    count, suspend_regs);
+	ret = mshv_vp_clr_suspend_regs(vp);	/* Starts running the vp */
 	if (ret) {
-		vp_err(vp, "Failed to resume vp execution. %lx\n", ret);
+		vp_err(vp, "Failed to resume vp execution: %lx\n", ret);
 		return ret;
 	}
 
+	/* If a signal occurred after entering kernel but before this point,
+	 * this will return immediately.
+	 */
 	ret = wait_event_interruptible(vp->run.vp_suspend_queue,
 				       vp->run.kicked_by_hv == 1);
-	if (ret) {
-		bool message_in_flight;
 
-		/*
-		 * Otherwise the waiting was interrupted by a signal: suspend
-		 * the vCPU explicitly and copy message in flight (if any).
-		 */
-		ret = mshv_suspend_vp(vp, &message_in_flight);
-		if (ret)
-			return ret;
-
-		/* Return if no message in flight */
-		if (!message_in_flight)
-			return -EINTR;
-
-		/* Wait for the message in flight. */
-		wait_event(vp->run.vp_suspend_queue, vp->run.kicked_by_hv == 1);
-	}
-
-	/*
-	 * Reset the flag to make the wait_event call above work
-	 * next time.
+	/* A signal could be concurrent with kicked_by_hv, so don't clear
+	 * that yet.
 	 */
+	if (ret) {
+		/* Signal woke us up, first stop the vcpu from running */
+		ret = mshv_vp_set_explicit_suspend(vp);
+		if (ret)
+			return ret;		/* Hard error */
+
+		/* Note that we got interrupted by user */
+		vp->run.flags.vp_eintr_pending = 1;
+
+		/* It is possible the hyp was also in the process of sending a
+		 * message at the same time, so handle that race.
+		 */
+		ret = mshv_vp_check_hyp_msg(vp);
+		if (ret)
+			return ret;		/* Hard error */
+
+		/* If there is a message in flight, wait for it to arrive */
+		if (vp->run.flags.intercept_suspend)
+			wait_event(vp->run.vp_suspend_queue,
+				   vp->run.kicked_by_hv == 1);
+	} else
+		vp->run.flags.intercept_suspend = 1;
+
 	vp->run.kicked_by_hv = 0;
 
 	return 0;
 }
 
-static int
-mshv_vp_dispatch(struct mshv_vp *vp, u32 flags,
-		 struct hv_output_dispatch_vp *res)
+/*
+ * Dispatch a vp on root scheduler. The hypercall will block, but every time
+ * slice it will return so hypervisor can inject the sched timer into root.
+ * So we just run with time_slice of 0.
+ */
+static int mshv_vp_root_sched_dispatch(struct mshv_vp *vp, u32 flags,
+				       struct hv_output_dispatch_vp *res)
 {
 	struct hv_input_dispatch_vp *input;
 	struct hv_output_dispatch_vp *output;
@@ -432,8 +554,8 @@ mshv_vp_dispatch(struct mshv_vp *vp, u32 flags,
 
 	input->partition_id = vp->vp_partition->pt_id;
 	input->vp_index = vp->vp_index;
-	input->time_slice = 0; /* Run forever until something happens */
-	input->spec_ctrl = 0; /* TODO: set sensible flags */
+	input->time_slice = 0;
+	input->spec_ctrl = 0;	/* TODO: set sensible flags */
 	input->flags = flags;
 
 	vtime_account_guest_enter();
@@ -465,45 +587,6 @@ mshv_vp_dispatch(struct mshv_vp *vp, u32 flags,
 	return hv_result_to_errno(status);
 }
 
-static int
-mshv_vp_set_explicit_suspend(struct mshv_vp *vp)
-{
-	struct hv_register_assoc explicit_suspend = {
-		.name = HV_REGISTER_EXPLICIT_SUSPEND,
-		.value.explicit_suspend.suspended = 1,
-	};
-	int ret;
-
-	ret = mshv_set_vp_registers(vp->vp_index, vp->vp_partition->pt_id,
-				    1, &explicit_suspend);
-
-	if (ret)
-		vp_err(vp, "Failed to explicitly suspend vCPU\n");
-
-	return ret;
-}
-
-static int
-mshv_vp_clear_explicit_suspend(struct mshv_vp *vp)
-{
-	struct hv_register_assoc explicit_suspend = {
-		.name = HV_REGISTER_EXPLICIT_SUSPEND,
-		.value.explicit_suspend.suspended = 0,
-	};
-	int ret;
-
-	ret = mshv_set_vp_registers(vp->vp_index, vp->vp_partition->pt_id,
-				    1, &explicit_suspend);
-
-	trace_mshv_vp_clear_explicit_suspend(vp->vp_partition->pt_id,
-					     vp->vp_index, ret);
-
-	if (ret)
-		vp_err(vp, "Failed to unsuspend\n");
-
-	return ret;
-}
-
 #if IS_ENABLED(CONFIG_X86_64)
 static u64 mshv_vp_interrupt_pending(struct mshv_vp *vp)
 {
@@ -528,8 +611,12 @@ static bool mshv_vp_dispatch_thread_blocked(struct mshv_vp *vp)
 	       self_vp_cntrs[HV_VP_COUNTER_ROOT_DISPATCH_THREAD_BLOCKED];
 }
 
-static int
-mshv_vp_wait_for_hv_kick(struct mshv_vp *vp)
+/*
+ * A vp got blocked on root scheduler. Wait till hypervisor notifies it is
+ * runnable again, or VMM wants to inject some event into it, or we get a
+ * wakeup from signal post. If interrupted via signal, vp_eintr_pending is set.
+ */
+static void mshv_vp_root_sched_wait(struct mshv_vp *vp)
 {
 	int ret;
 
@@ -537,8 +624,10 @@ mshv_vp_wait_for_hv_kick(struct mshv_vp *vp)
 				       (vp->run.kicked_by_hv == 1 &&
 					!mshv_vp_dispatch_thread_blocked(vp)) ||
 				       mshv_vp_interrupt_pending(vp));
-	if (ret)
-		return -EINTR;
+	if (ret) {
+		vp->run.flags.vp_eintr_pending = 1;
+		return;
+	}
 
 	trace_mshv_vp_wait_for_hv_kick(vp->vp_partition->pt_id,
 				       vp->vp_index,
@@ -546,62 +635,66 @@ mshv_vp_wait_for_hv_kick(struct mshv_vp *vp)
 				       mshv_vp_dispatch_thread_blocked(vp),
 				       mshv_vp_interrupt_pending(vp));
 
+	/* If woken up due to interrupt_pending, hypervisor allows running vp
+	 * in blocked state with HV_DISPATCH_VP_FLAG_SCAN_INTERRUPT_INJECTION
+	 * flag.
+	 */
 	vp->run.flags.root_sched_blocked = 0;
 	vp->run.kicked_by_hv = 0;
-
-	return 0;
 }
 
-/* Must be called with interrupts enabled */
+/*
+ * Must be called with interrupts enabled
+ *
+ * Returns:	0 : intercept_suspend || explicit_suspend || vp_eintr_pending
+ *	   -errno : hard error.
+ */
 static long mshv_run_vp_with_root_scheduler(struct mshv_vp *vp)
 {
 	long ret;
+	u32 out_event, flags = 0;
+	struct hv_output_dispatch_vp output;
 
-	if (vp->run.flags.root_sched_blocked) {
-		/*
-		 * Dispatch state of this VP is blocked. Need to wait
-		 * for the hypervisor to clear the blocked state before
-		 * dispatching it.
-		 */
-		ret = mshv_vp_wait_for_hv_kick(vp);
-		if (ret)
-			return ret;
-	}
+	ret = mshv_vp_clr_suspend_regs(vp);
+	if (ret)
+		return ret;
 
-	if (!vp->run.flags.intercept_suspend) {
-		ret = mshv_vp_clear_explicit_suspend(vp);
-		if (ret)
-			return ret;
-	}
+	while (1) {
+		trace_mshv_xfer_to_guest_mode_work(vp->vp_partition->pt_id,
+						   vp->vp_index,
+						   read_thread_flags(), ret);
 
-	do {
-		u32 flags = 0;
-		struct hv_output_dispatch_vp output;
-
-		if (__xfer_to_guest_mode_work_pending()) {
-			ret = xfer_to_guest_mode_handle_work();
-
-			trace_mshv_xfer_to_guest_mode_work(vp->vp_partition->pt_id,
-							   vp->vp_index,
-							   read_thread_flags(),
-							   ret);
-
-			if (ret)
-				break;
+		ret = xfer_to_guest_mode_handle_work();
+		if (ret) {
+			if (ret == -EINTR) {
+				vp->run.flags.vp_eintr_pending = 1;
+				ret = 0;
+			}
+			break;
 		}
 
-		if (vp->run.flags.intercept_suspend)
-			flags |= HV_DISPATCH_VP_FLAG_CLEAR_INTERCEPT_SUSPEND;
+		if (vp->run.flags.root_sched_blocked) {
+			/* Wait till hyp tells us we are runnable again, or
+			 * some other event happens. Will set vp_eintr_pending.
+			 */
+			mshv_vp_root_sched_wait(vp);
+			if (vp->run.flags.vp_eintr_pending)
+				break;		/* ret == 0 */
+		}
 
 		if (mshv_vp_interrupt_pending(vp))
 			flags |= HV_DISPATCH_VP_FLAG_SCAN_INTERRUPT_INJECTION;
 
-		ret = mshv_vp_dispatch(vp, flags, &output);
+		if (vp->run.flags.intercept_suspend)
+			flags |= HV_DISPATCH_VP_FLAG_CLEAR_INTERCEPT_SUSPEND;
+
+		ret = mshv_vp_root_sched_dispatch(vp, flags, &output);
 		if (ret)
 			break;
 
 		vp->run.flags.intercept_suspend = 0;
 
+		out_event = output.dispatch_event;
 		if (output.dispatch_state == HV_VP_DISPATCH_STATE_BLOCKED) {
 			vp->run.flags.root_sched_blocked = 1;
 			if (output.dispatch_event ==
@@ -626,28 +719,13 @@ static long mshv_run_vp_with_root_scheduler(struct mshv_vp *vp)
 				if (ret)
 					break;
 			}
-
-			/*
-			 * Wait for the hypervisor to unblock the VP before
-			 * re-dispatching. The VP cannot be dispatched while in
-			 * the blocked state.
-			 */
-			ret = mshv_vp_wait_for_hv_kick(vp);
-			if (ret)
-				break;
 		} else {
-			/* HV_VP_DISPATCH_STATE_READY */
-			if (output.dispatch_event ==
-						HV_VP_DISPATCH_EVENT_INTERCEPT)
+			/* dispatch_state == HV_VP_DISPATCH_STATE_READY */
+			if (out_event == HV_VP_DISPATCH_EVENT_INTERCEPT) {
 				vp->run.flags.intercept_suspend = 1;
+				break;
+			}
 		}
-	} while (!vp->run.flags.intercept_suspend);
-
-	if (!vp->run.flags.intercept_suspend) {
-		int rc = mshv_vp_set_explicit_suspend(vp);
-
-		if (rc)
-			ret = rc;
 	}
 
 	return ret;
@@ -876,31 +954,84 @@ static bool mshv_vp_handle_intercept(struct mshv_vp *vp)
 	return false;
 }
 
+/*
+ * Run a vcpu on current scheduler (root, core, classic, etc...).
+ *
+ * Upon return, it is guaranteed that the vcpu state will be:
+ *	intercept_suspend || explicit_suspend || hard-error
+ *
+ * Signals: a signal can interrupt this ioctl as long as it happens after
+ *	    entering the kernel or before our last check in the exit paths.
+ *	    Since most VMMs use null handlers, it could be lost. If it does
+ *	    happen in the kernel window, we first process any pending messages,
+ *	    then return EINTR. A return with EINTR is guaranteed to put the
+ *	    vcpu in explicit_suspend state.
+ *
+ * Returns:  0 : there is a pending message/intercept for VMM to process
+ *	 -EINTR: the vcpu was put in explicit_suspend with no pending messages
+ *	 -errno: a hard error occurred
+ */
 static long mshv_vp_ioctl_run_vp(struct mshv_vp *vp, void __user *ret_msg)
 {
 	long rc;
 
 	trace_mshv_run_vp_entry(vp->vp_partition->pt_id, vp->vp_index);
 
-	do {
+	while (1) {
+		if (vp->run.flags.vp_eintr_pending)
+			goto out_eintr;
+
 		if (hv_scheduler_type == HV_SCHEDULER_TYPE_ROOT)
 			rc = mshv_run_vp_with_root_scheduler(vp);
 		else
 			rc = mshv_run_vp_with_hyp_scheduler(vp);
-	} while (rc == 0 && mshv_vp_handle_intercept(vp));
+		if (rc)
+			break;			/* Hard error */
+
+		if (vp->run.flags.intercept_suspend) {
+			if (mshv_vp_handle_intercept(vp))
+				continue;
+			else
+				break;
+		}
+	}
 
 	trace_mshv_run_vp_exit(vp->vp_partition->pt_id, vp->vp_index,
 			       vp->vp_intercept_msg_page->header.message_type,
 			       rc);
 
-	if (rc)
+	if (rc)		/* Hard error, exit right away */
 		return rc;
 
-	if (copy_to_user(ret_msg, vp->vp_intercept_msg_page,
-			 sizeof(struct hv_message)))
-		rc = -EFAULT;
+	if (vp->run.flags.intercept_suspend) {
+		if (copy_to_user(ret_msg, vp->vp_intercept_msg_page,
+				 sizeof(struct hv_message)))
+			rc = -EFAULT;
+
+		/* Check for any signal that might have come outside the
+		 * wait_event window.
+		 */
+		if (signal_pending(current))
+			vp->run.flags.vp_eintr_pending = 1;
+	} else if (vp->run.flags.vp_eintr_pending) {
+		goto out_eintr;
+
+	} else {
+		vp_warn(vp, "Returning without IS or EINTR\n");
+	}
 
 	return rc;
+
+out_eintr:
+	rc = mshv_vp_suspend_for_eintr(vp);
+	trace_mshv_run_vp_exit(vp->vp_partition->pt_id, vp->vp_index,
+			       vp->vp_intercept_msg_page->header.message_type,
+			       rc);
+	if (rc)
+		return rc;	/* Hard error */
+
+	vp->run.flags.vp_eintr_pending = 0;
+	return -EINTR;
 }
 
 static int
@@ -1621,6 +1752,9 @@ mshv_partition_ioctl_create_vp(struct mshv_partition *partition,
 	 * reader that observes a non-NULL pointer in pt_vp_array.
 	 */
 	smp_store_release(&partition->pt_vp_array[args.vp_index], vp);
+
+	/* All vps are created in explicit_suspend state by hypervisor */
+	vp->run.flags.explicit_suspend = 1;
 
 	/*
 	 * fd_install() is the userspace-visibility commit point.  Must be the
@@ -2718,8 +2852,10 @@ static int mshv_partition_ioctl_scrub(struct mshv_partition *partition)
 	for (i = 0; i < MSHV_MAX_VPS; i++) {
 		struct mshv_vp *vp = partition->pt_vp_array[i];
 
-		if (vp)
+		if (vp) {
 			vp->run.flags.intercept_suspend = 0;
+			vp->run.flags.explicit_suspend = 1;
+		}
 	}
 
 unlock:
