@@ -707,7 +707,9 @@ static int mshv_gpfns_to_pages(struct mshv_partition *partition,
 
 		offset = gfn - region->start_gfn;
 		mutex_lock(&region->mreg_mutex);
-		if (offset >= region->nr_pages || !region->mreg_pages[offset]) {
+		if (region->mreg_type != MSHV_REGION_TYPE_MEM_PINNED ||
+		    !region->mreg_pages || offset >= region->nr_pages ||
+		    !region->mreg_pages[offset]) {
 			ret = -EFAULT;
 			mutex_unlock(&region->mreg_mutex);
 			mshv_region_put(region);

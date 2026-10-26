@@ -17,6 +17,9 @@
 
 #include "mshv_root.h"
 
+/* Process memory regions in chunks to avoid soft lockups and livelock */
+#define MSHV_MAX_PAGES_BATCH (SZ_2M / PAGE_SIZE)
+
 /* Hypervisor base pages per large page (2 MiB / 4 KiB) */
 #define HV_PAGES_PER_LARGE_PAGE	(SZ_2M / HV_HYP_PAGE_SIZE)
 
@@ -182,7 +185,7 @@ struct mshv_mem_region *mshv_region_create(u64 guest_pfn, u64 nr_pages,
 {
 	struct mshv_mem_region *region;
 
-	region = vzalloc(sizeof(*region) + sizeof(struct page *) * nr_pages);
+	region = kzalloc(sizeof(*region), GFP_KERNEL);
 	if (!region)
 		return ERR_PTR(-ENOMEM);
 
@@ -220,6 +223,9 @@ int mshv_region_share(struct mshv_mem_region *region)
 {
 	u32 flags = HV_MODIFY_SPA_PAGE_HOST_ACCESS_MAKE_SHARED;
 
+	if (!region->mreg_pages)
+		return 0;
+
 	return mshv_region_process_range(region, flags,
 					 0, region->nr_pages,
 					 region->mreg_pages,
@@ -243,6 +249,9 @@ static int mshv_region_chunk_unshare(struct mshv_mem_region *region,
 int mshv_region_unshare(struct mshv_mem_region *region)
 {
 	u32 flags = HV_MODIFY_SPA_PAGE_HOST_ACCESS_MAKE_EXCLUSIVE;
+
+	if (region->mreg_type != MSHV_REGION_TYPE_MEM_PINNED)
+		return -EINVAL;
 
 	return mshv_region_process_range(region, flags,
 					 0, region->nr_pages,
@@ -288,8 +297,11 @@ int mshv_region_map(struct mshv_mem_region *region)
 static void mshv_region_invalidate_pages(struct mshv_mem_region *region,
 					 u64 page_offset, u64 page_count)
 {
-	if (region->mreg_type == MSHV_REGION_TYPE_MEM_PINNED)
-		unpin_user_pages(region->mreg_pages + page_offset, page_count);
+	if (region->mreg_type != MSHV_REGION_TYPE_MEM_PINNED ||
+	    !region->mreg_pages)
+		return;
+
+	unpin_user_pages(region->mreg_pages + page_offset, page_count);
 
 	memset(region->mreg_pages + page_offset, 0,
 	       page_count * sizeof(struct page *));
@@ -306,6 +318,11 @@ int mshv_region_pin(struct mshv_mem_region *region)
 	struct page **pages;
 	__u64 userspace_addr;
 	int ret;
+
+	region->mreg_pages = vcalloc(region->nr_pages,
+				     sizeof(*region->mreg_pages));
+	if (!region->mreg_pages)
+		return -ENOMEM;
 
 	for (done_count = 0; done_count < region->nr_pages; done_count += ret) {
 		pages = region->mreg_pages + done_count;
@@ -424,7 +441,9 @@ static void mshv_region_destroy(struct kref *ref)
 
 	mshv_region_invalidate(region);
 
-	vfree(region);
+	if (region->mreg_type == MSHV_REGION_TYPE_MEM_PINNED)
+		vfree(region->mreg_pages);
+	kfree(region);
 }
 
 void mshv_region_put(struct mshv_mem_region *region)
@@ -496,6 +515,7 @@ static int mshv_region_collect_and_map(struct mshv_mem_region *region,
 	struct hmm_range range = {
 		.notifier = &region->mreg_mni,
 	};
+	struct page **pages;
 	unsigned long *pfns;
 	int ret;
 	u64 i;
@@ -518,19 +538,18 @@ static int mshv_region_collect_and_map(struct mshv_mem_region *region,
 	if (ret)
 		goto out;
 
+	pages = (struct page **)pfns;
 	for (i = 0; i < page_count; i++) {
 		if ((pfns[i] & HMM_PFN_VALID) &&
 			(!(region->hv_map_flags & HV_MAP_GPA_WRITABLE) ||
 			 (pfns[i] & HMM_PFN_WRITE)))
-			region->mreg_pages[page_offset + i] =
-				hmm_pfn_to_page(pfns[i]);
+			pages[i] = hmm_pfn_to_page(pfns[i]);
 		else
-			region->mreg_pages[page_offset + i] = NULL;
+			pages[i] = NULL;
 	}
 
 	ret = mshv_region_remap_pages(region, region->hv_map_flags,
-				      page_offset, page_count,
-				      region->mreg_pages + page_offset);
+				      page_offset, page_count, pages);
 
 	mutex_unlock(&region->mreg_mutex);
 out:
@@ -574,8 +593,23 @@ int mshv_region_map_no_access(struct mshv_mem_region *region)
  */
 int mshv_region_map_populated(struct mshv_mem_region *region)
 {
-	return mshv_region_collect_and_map(region, 0, region->nr_pages,
-					   false);
+	u64 page_offset, count;
+	int ret;
+
+	for (page_offset = 0; page_offset < region->nr_pages;
+	     page_offset += MSHV_MAX_PAGES_BATCH) {
+		count = min_t(u64, MSHV_MAX_PAGES_BATCH,
+			      region->nr_pages - page_offset);
+
+		ret = mshv_region_collect_and_map(region, page_offset,
+						  count, false);
+		if (ret)
+			return ret;
+
+		cond_resched();
+	}
+
+	return 0;
 }
 
 bool mshv_region_handle_gfn_fault(struct mshv_mem_region *region, u64 gfn)
@@ -648,8 +682,6 @@ static bool mshv_region_interval_invalidate(struct mmu_interval_notifier *mni,
 	ret = mshv_region_map_no_access_range(region, page_offset, page_count);
 	if (ret)
 		goto out_unlock;
-
-	mshv_region_invalidate_pages(region, page_offset, page_count);
 
 	mutex_unlock(&region->mreg_mutex);
 
