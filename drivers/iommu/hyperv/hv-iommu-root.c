@@ -444,7 +444,8 @@ static int hv_iommu_direct_attach_device(struct pci_dev *pdev, u64 ptid)
 }
 
 /* Attach a device for passthru to guest VMs, host apps like SPDK, etc */
-static int hv_iommu_attach_dev(struct iommu_domain *immdom, struct device *dev)
+static int hv_iommu_attach_dev(struct iommu_domain *immdom, struct device *dev,
+			       struct iommu_domain *old)
 {
 	struct pci_dev *pdev;
 	int rc;
