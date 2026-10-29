@@ -285,44 +285,36 @@ TRACE_EVENT(mshv_run_vp_entry,
 );
 
 TRACE_EVENT(mshv_run_vp_exit,
-	    TP_PROTO(u64 partition_id, u32 vp_index, u64 hv_message_type, long ret),
-	    TP_ARGS(partition_id, vp_index, hv_message_type, ret),
+	    TP_PROTO(u64 partition_id, u32 vp_index, bool intercept_suspend,
+		     bool explicit_suspend, bool vp_eintr_pending,
+		     u64 hv_message_type, long ret),
+	    TP_ARGS(partition_id, vp_index, intercept_suspend, explicit_suspend,
+		    vp_eintr_pending, hv_message_type, ret),
 	    TP_STRUCT__entry(
 		    __field(u64, partition_id)
 		    __field(u32, vp_index)
+		    __field(bool, intercept_suspend)
+		    __field(bool, explicit_suspend)
+		    __field(bool, vp_eintr_pending)
 		    __field(u64, hv_message_type)
 		    __field(long, ret)
 	    ),
 	    TP_fast_assign(
 		    __entry->partition_id = partition_id;
 		    __entry->vp_index = vp_index;
+		    __entry->intercept_suspend = intercept_suspend;
+		    __entry->explicit_suspend = explicit_suspend;
+		    __entry->vp_eintr_pending = vp_eintr_pending;
 		    __entry->hv_message_type = hv_message_type;
 		    __entry->ret = ret;
 	    ),
-	    TP_printk("partition_id=%llu vp_index=%u hv_message_type=%#llx ret=%ld",
+	    TP_printk("partition_id=%llu vp_index=%u IS:%d ES: %d vp_eintr_pending:%d hv_message_type=%#llx ret=%ld",
 		    __entry->partition_id,
 		    __entry->vp_index,
+		    __entry->intercept_suspend,
+		    __entry->explicit_suspend,
+		    __entry->vp_eintr_pending,
 		    __entry->hv_message_type,
-		    __entry->ret
-	    )
-);
-
-TRACE_EVENT(mshv_vp_clear_explicit_suspend,
-	    TP_PROTO(u64 partition_id, u32 vp_index, int ret),
-	    TP_ARGS(partition_id, vp_index, ret),
-	    TP_STRUCT__entry(
-		    __field(u64, partition_id)
-		    __field(u32, vp_index)
-		    __field(int, ret)
-	    ),
-	    TP_fast_assign(
-		    __entry->partition_id = partition_id;
-		    __entry->vp_index = vp_index;
-		    __entry->ret = ret;
-	    ),
-	    TP_printk("partition_id=%llu vp_index=%u ret=%d",
-		    __entry->partition_id,
-		    __entry->vp_index,
 		    __entry->ret
 	    )
 );

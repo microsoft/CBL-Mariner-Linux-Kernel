@@ -377,6 +377,25 @@ struct mshv_root_hvcall {
  */
 #define MSHV_SCRUB_PARTITION	_IO(MSHV_IOCTL, 0x0B)
 
+/* Cancel a running VP */
+struct mshv_cancel_vp {
+	__u32 vp_index;         /* In */
+	__u32 rsvd;             /* MBZ */
+};
+
+/*
+ * Cancel or stop running a vp asynchronously.
+ *
+ * Given a vp index, cancel or stop it. The call will result in notifying the
+ * hypervisor to stop the vp, and return right away without waiting for the vp
+ * to be in any suspended state. As the vp suspends itself, it will return
+ * EINTR. However, if the hypervisor is in the middle of sending a message, the
+ * vp will receive the message first, then the next run ioctl will return
+ * immediately with EINTR. The operation should be considered complete
+ * when the vp has returned with EINTR.
+ */
+#define MSHV_CANCEL_VP		_IOW(MSHV_IOCTL, 0x0C, struct mshv_cancel_vp)
+
 /*
  * Deprecated partition ioctls - backward compat with older userspace mshv crate v0.3.0
  * Superseded by MSHV_ROOT_HVCALL
