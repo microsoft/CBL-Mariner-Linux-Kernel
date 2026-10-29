@@ -43,6 +43,9 @@ TEST(abi_layout)
 	EXPECT_EQ((size_t)16, sizeof(struct mshv_user_irq_entry));
 	EXPECT_EQ((size_t)8, sizeof(struct mshv_user_irq_table));
 	EXPECT_EQ((size_t)32, sizeof(struct mshv_gpap_access_bitmap));
+#if defined(MSHV_GET_GPAP_RANGE_ACCESS)
+	EXPECT_EQ((size_t)40, sizeof(struct mshv_gpap_range_access_states));
+#endif
 	EXPECT_EQ((size_t)32, sizeof(struct mshv_root_hvcall));
 	EXPECT_EQ((size_t)4, sizeof(struct mshv_create_vp));
 	EXPECT_EQ((size_t)MSHV_RUN_VP_BUF_SZ, sizeof(struct mshv_run_vp));
@@ -681,13 +684,14 @@ TEST_F(mshv, partition_ioctl_validation)
 
 TEST_F(mshv, guest_memory_lifecycle)
 {
-	struct mshv_user_mem_region mem = {
-		.size = MSHV_HV_PAGE_SIZE,
-		.flags = (1U << MSHV_SET_MEM_BIT_WRITABLE) |
-			 (1U << MSHV_SET_MEM_BIT_EXECUTABLE),
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = MSHV_HV_PAGE_SIZE,
+			.flags = (1U << MSHV_SET_MEM_BIT_WRITABLE) |
+				 (1U << MSHV_SET_MEM_BIT_EXECUTABLE),
+		},
 	};
 	struct mshv_user_mem_region unmap;
-	void *guest_mem;
 	int partition_fd;
 
 	partition_fd = create_partition(self->fd, 0);
@@ -696,37 +700,34 @@ TEST_F(mshv, guest_memory_lifecycle)
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL))
 		TH_LOG("MSHV_INITIALIZE_PARTITION failed: %s", strerror(errno));
 
-	guest_mem = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem))
-		TH_LOG("MSHV_SET_GUEST_MEMORY failed: %s", strerror(errno));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
 	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EEXIST);
+			   &memory.region, EEXIST);
 
-	unmap = mem;
+	unmap = memory.region;
 	unmap.size += MSHV_HV_PAGE_SIZE;
 	unmap.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
 	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
 			   &unmap, EINVAL);
 
-	unmap = mem;
+	unmap = memory.region;
 	unmap.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &unmap));
 	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
 			   &unmap, ENOENT);
 
-	EXPECT_EQ(0, munmap(guest_mem, MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
 
 TEST_F(mshv, guest_memory_cleanup)
 {
-	struct mshv_user_mem_region mem = {
-		.size = MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
 	__u32 *guest_mem;
 	int partition_fd;
@@ -735,67 +736,61 @@ TEST_F(mshv, guest_memory_cleanup)
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
 
-	guest_mem = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
+	guest_mem = memory.addr;
 
 	ASSERT_EQ(0, close(partition_fd));
 	*guest_mem = 0x12345678;
 	EXPECT_EQ((__u32)0x12345678, *guest_mem);
-	EXPECT_EQ(0, munmap(guest_mem, MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 }
 
 TEST_F(mshv, guest_memory_munmap_invalidation)
 {
-	struct mshv_user_mem_region mem = {
-		.size = 2 * MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = 2 * MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
-	void *guest_mem;
 	int partition_fd;
 
 	partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
-	guest_mem = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
 
-	ASSERT_EQ(0, munmap(guest_mem, mem.size));
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, munmap(memory.addr, memory.region.size));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
 
 	EXPECT_EQ(0, close(partition_fd));
 }
 
 TEST_F(mshv, guest_memory_partial_invalidation)
 {
-	struct mshv_user_mem_region mem = {
-		.size = 3 * MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = 3 * MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
-	void *guest_mem;
 	int partition_fd;
 
 	partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
-	guest_mem = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
 
-	ASSERT_EQ(0, mprotect((char *)guest_mem + MSHV_HV_PAGE_SIZE,
+	ASSERT_EQ(0, mprotect((char *)memory.addr + MSHV_HV_PAGE_SIZE,
 			      MSHV_HV_PAGE_SIZE, PROT_NONE));
 
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
-	EXPECT_EQ(0, munmap(guest_mem, mem.size));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
 
@@ -2236,9 +2231,11 @@ TEST_F(mshv, eventfd_cleanup_on_partition_close)
 
 TEST_F(mshv, gpap_access_bitmap)
 {
-	struct mshv_user_mem_region mem = {
-		.size = MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
 	struct mshv_gpap_access_bitmap args = {
 		.access_type = MSHV_GPAP_ACCESS_TYPE_DIRTY,
@@ -2247,14 +2244,13 @@ TEST_F(mshv, gpap_access_bitmap)
 	};
 	__u8 bitmap;
 	void *fault_page;
-	void *guest_mem;
 	int partition_fd;
 	int gpap_ret;
 
 	partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
-	gpap_ret = enable_gpap_tracking(partition_fd);
+	gpap_ret = enable_gpap_tracking(partition_fd, NULL);
 	if (gpap_ret && gpap_tracking_unsupported(errno)) {
 		gpap_ret = errno;
 		close(partition_fd);
@@ -2265,11 +2261,8 @@ TEST_F(mshv, gpap_access_bitmap)
 		TH_LOG("enabling GPA page access tracking failed: %s",
 		       strerror(errno));
 
-	guest_mem = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping tracking memory failed: %s", strerror(errno));
 
 	fault_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_NONE,
 			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2313,18 +2306,20 @@ TEST_F(mshv, gpap_access_bitmap)
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
 	EXPECT_EQ(0, bitmap & 1);
 
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
-	EXPECT_EQ(0, munmap(guest_mem, MSHV_HV_PAGE_SIZE));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
 
 TEST_F(mshv, gpap_access_bitmap_multiple_pages)
 {
 	enum { PAGE_COUNT = 10 };
-	struct mshv_user_mem_region mem = {
-		.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
 	struct mshv_gpap_access_bitmap args = {
 		.access_type = MSHV_GPAP_ACCESS_TYPE_DIRTY,
@@ -2332,14 +2327,13 @@ TEST_F(mshv, gpap_access_bitmap_multiple_pages)
 		.page_count = PAGE_COUNT,
 	};
 	__u16 bitmap;
-	void *guest_mem;
 	int partition_fd;
 	int gpap_ret;
 
 	partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
-	gpap_ret = enable_gpap_tracking(partition_fd);
+	gpap_ret = enable_gpap_tracking(partition_fd, NULL);
 	if (gpap_ret && gpap_tracking_unsupported(errno)) {
 		gpap_ret = errno;
 		close(partition_fd);
@@ -2350,11 +2344,8 @@ TEST_F(mshv, gpap_access_bitmap_multiple_pages)
 		TH_LOG("enabling GPA page access tracking failed: %s",
 		       strerror(errno));
 
-	guest_mem = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping tracking memory failed: %s", strerror(errno));
 
 	args.bitmap_ptr = (uintptr_t)&bitmap;
 	bitmap = 0;
@@ -2373,9 +2364,9 @@ TEST_F(mshv, gpap_access_bitmap_multiple_pages)
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
 	EXPECT_EQ((__u16)0, bitmap);
 
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
-	EXPECT_EQ(0, munmap(guest_mem, mem.size));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
 
@@ -2391,23 +2382,24 @@ TEST_F(mshv, gpap_access_bitmap_buffer_bounds)
 		.bitmap = { 0, 0 },
 		.after = 0x5a,
 	};
-	struct mshv_user_mem_region mem = {
-		.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
 	struct mshv_gpap_access_bitmap args = {
 		.access_type = MSHV_GPAP_ACCESS_TYPE_DIRTY,
 		.access_op = MSHV_GPAP_ACCESS_OP_SET,
 		.page_count = PAGE_COUNT,
 	};
-	void *guest_mem;
 	int partition_fd;
 	int gpap_ret;
 
 	partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
-	gpap_ret = enable_gpap_tracking(partition_fd);
+	gpap_ret = enable_gpap_tracking(partition_fd, NULL);
 	if (gpap_ret && gpap_tracking_unsupported(errno)) {
 		gpap_ret = errno;
 		close(partition_fd);
@@ -2417,11 +2409,8 @@ TEST_F(mshv, gpap_access_bitmap_buffer_bounds)
 	ASSERT_EQ(0, gpap_ret)
 		TH_LOG("enabling GPA page access tracking failed: %s",
 		       strerror(errno));
-	guest_mem = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping tracking memory failed: %s", strerror(errno));
 
 	args.bitmap_ptr = (uintptr_t)output.bitmap;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
@@ -2430,18 +2419,20 @@ TEST_F(mshv, gpap_access_bitmap_buffer_bounds)
 	EXPECT_EQ((__u8)0xff, output.bitmap[0]);
 	EXPECT_EQ((__u8)0x01, output.bitmap[1]);
 
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
-	EXPECT_EQ(0, munmap(guest_mem, mem.size));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
 
 TEST_F(mshv, gpap_access_bitmap_batches)
 {
 	enum { PAGE_COUNT = 4096 };
-	struct mshv_user_mem_region mem = {
-		.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
 	struct mshv_gpap_access_bitmap args = {
 		.access_type = MSHV_GPAP_ACCESS_TYPE_DIRTY,
@@ -2449,7 +2440,6 @@ TEST_F(mshv, gpap_access_bitmap_batches)
 		.page_count = PAGE_COUNT,
 	};
 	__u8 bitmap[PAGE_COUNT / 8] = {};
-	void *guest_mem;
 	int partition_fd;
 	int gpap_ret;
 	size_t i;
@@ -2457,7 +2447,7 @@ TEST_F(mshv, gpap_access_bitmap_batches)
 	partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
-	gpap_ret = enable_gpap_tracking(partition_fd);
+	gpap_ret = enable_gpap_tracking(partition_fd, NULL);
 	if (gpap_ret && gpap_tracking_unsupported(errno)) {
 		gpap_ret = errno;
 		close(partition_fd);
@@ -2467,11 +2457,8 @@ TEST_F(mshv, gpap_access_bitmap_batches)
 	ASSERT_EQ(0, gpap_ret)
 		TH_LOG("enabling GPA page access tracking failed: %s",
 		       strerror(errno));
-	guest_mem = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping tracking memory failed: %s", strerror(errno));
 
 	args.bitmap_ptr = (uintptr_t)bitmap;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
@@ -2482,19 +2469,21 @@ TEST_F(mshv, gpap_access_bitmap_batches)
 	for (i = 0; i < ARRAY_SIZE(bitmap); i++)
 		ASSERT_EQ((__u8)0xff, bitmap[i]);
 
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
-	EXPECT_EQ(0, munmap(guest_mem, mem.size));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
 
 TEST_F(mshv, gpap_access_bitmap_subrange)
 {
 	enum { PAGE_COUNT = 10 };
-	struct mshv_user_mem_region mem = {
-		.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
-		.guest_pfn = 100,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = PAGE_COUNT * MSHV_HV_PAGE_SIZE,
+			.guest_pfn = 100,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
 	struct mshv_gpap_access_bitmap args = {
 		.access_type = MSHV_GPAP_ACCESS_TYPE_DIRTY,
@@ -2503,14 +2492,13 @@ TEST_F(mshv, gpap_access_bitmap_subrange)
 		.gpap_base = 100,
 	};
 	__u16 bitmap;
-	void *guest_mem;
 	int partition_fd;
 	int gpap_ret;
 
 	partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
 		TH_LOG("partition initialization failed: %s", strerror(errno));
-	gpap_ret = enable_gpap_tracking(partition_fd);
+	gpap_ret = enable_gpap_tracking(partition_fd, NULL);
 	if (gpap_ret && gpap_tracking_unsupported(errno)) {
 		gpap_ret = errno;
 		close(partition_fd);
@@ -2521,11 +2509,8 @@ TEST_F(mshv, gpap_access_bitmap_subrange)
 		TH_LOG("enabling GPA page access tracking failed: %s",
 		       strerror(errno));
 
-	guest_mem = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, guest_mem);
-	mem.userspace_addr = (uintptr_t)guest_mem;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping tracking memory failed: %s", strerror(errno));
 
 	args.bitmap_ptr = (uintptr_t)&bitmap;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
@@ -2544,11 +2529,511 @@ TEST_F(mshv, gpap_access_bitmap_subrange)
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
 	EXPECT_EQ((__u16)0x0387, bitmap);
 
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
-	EXPECT_EQ(0, munmap(guest_mem, mem.size));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
+
+/*
+ * With ordinary page tracking and a mixed clean/accessed/dirty baseline,
+ * repeated bitmap NOOP reads of both access types must preserve every page's
+ * state. This does not require the range-tracking hypercall or configuration.
+ */
+TEST_F(mshv, gpap_access_bitmap_noop)
+{
+	const __u8 expected[] = { 0, 1, 3, 0 };
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = ARRAY_SIZE(expected) * MSHV_HV_PAGE_SIZE,
+			.guest_pfn = 0x100,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
+	};
+	unsigned int pass;
+	__u16 status;
+	int partition_fd, ret, error;
+
+	partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+	ret = enable_gpap_tracking(partition_fd, &status);
+	error = errno;
+	if (ret < 0 && gpap_tracking_status_unsupported(status)) {
+		EXPECT_EQ(0, close(partition_fd));
+		SKIP(return, "GPA page access tracking unsupported: status=%#x errno=%d",
+		     status, error);
+	}
+	ASSERT_EQ(0, ret)
+		TH_LOG("enabling GPA page access tracking: status=%#x errno=%d (%s)",
+		       status, error, strerror(error));
+	ASSERT_EQ(0, status);
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, true));
+	gpap_bitmap_update(_metadata, partition_fd, memory.region.guest_pfn,
+			   ARRAY_SIZE(expected), MSHV_GPAP_ACCESS_TYPE_ACCESSED,
+			   MSHV_GPAP_ACCESS_OP_CLEAR);
+	gpap_bitmap_update(_metadata, partition_fd, memory.region.guest_pfn + 1,
+			   1, MSHV_GPAP_ACCESS_TYPE_ACCESSED, MSHV_GPAP_ACCESS_OP_SET);
+	gpap_bitmap_update(_metadata, partition_fd, memory.region.guest_pfn + 2,
+			   1, MSHV_GPAP_ACCESS_TYPE_DIRTY, MSHV_GPAP_ACCESS_OP_SET);
+	for (pass = 0; pass < 3; pass++) {
+		gpap_bitmap_expect(_metadata, partition_fd, memory.region.guest_pfn,
+				   expected, ARRAY_SIZE(expected));
+	}
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
+	EXPECT_EQ(0, close(partition_fd));
+}
+
+#if defined(MSHV_GET_GPAP_RANGE_ACCESS)
+FIXTURE(mshv_range)
+{
+	int fd;
+	int partition_fd;
+	struct mshv_test_memory memory;
+	__u8 *scratch;
+	size_t page_size;
+};
+
+FIXTURE_SETUP(mshv_range)
+{
+	long page_size;
+
+	self->fd = -1;
+	self->partition_fd = -1;
+	self->memory.addr = MAP_FAILED;
+	self->scratch = MAP_FAILED;
+	if (geteuid())
+		SKIP(return, "MSHV tests require root");
+	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
+	if (self->fd < 0 &&
+	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
+		SKIP(return, "%s is unavailable", MSHV_PATH);
+	ASSERT_GE(self->fd, 0);
+	self->partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(self->partition_fd, 0)
+		TH_LOG("initializing range-query partition: %s", strerror(errno));
+	page_size = sysconf(_SC_PAGESIZE);
+	ASSERT_GT(page_size, 0);
+	self->page_size = page_size;
+	self->scratch = mmap(NULL, 2 * self->page_size, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, self->scratch);
+	ASSERT_EQ(0, mprotect(self->scratch + self->page_size,
+			      self->page_size, PROT_NONE));
+}
+
+FIXTURE_TEARDOWN(mshv_range)
+{
+	/* ASSERT can enter teardown with its optional-handler trigger still set. */
+	_metadata->trigger = 0;
+	if (self->memory.registered) {
+		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->memory.region));
+	}
+	if (self->partition_fd >= 0)
+		EXPECT_EQ(0, close(self->partition_fd));
+	if (self->memory.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
+	if (self->scratch != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->scratch, 2 * self->page_size));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * With an initialized partition and no tracking prerequisite, malformed
+ * fields must return EINVAL without changing the request or output buffer.
+ * The partition must remain usable after every rejected request.
+ */
+TEST_F(mshv_range, range_access_invalid_args)
+{
+	__u8 output[8];
+	const struct mshv_gpap_range_access_states valid = {
+		.range_size = MSHV_GPAP_ACCESS_RANGE_4K,
+		.range_count = 1,
+		.output_buffer = (uintptr_t)output,
+		.hvcall_status = UINT64_MAX,
+	};
+	struct mshv_gpap_range_access_states args;
+	size_t i;
+
+	memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+	for (i = 0; i < 5 + sizeof(args.rsvd); i++) {
+		args = valid;
+		switch (i) {
+		case 0:
+			args.flags = 1U << 4;
+			break;
+		case 1:
+			args.range_size = MSHV_GPAP_ACCESS_RANGE_COUNT;
+			break;
+		case 2:
+			args.range_size = UINT8_MAX;
+			break;
+		case 3:
+			args.range_count = 0;
+			break;
+		case 4:
+			args.output_buffer = 0;
+			break;
+		default:
+			args.rsvd[i - 5] = 1;
+			break;
+		}
+		gpap_expect_invalid(_metadata, self->partition_fd, &args,
+				    output, sizeof(output));
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_INITIALIZE_PARTITION, 0));
+	}
+}
+
+/*
+ * With tracking disabled, conflicting 4 KiB flags and unsupported larger-range
+ * flag combinations must be rejected before reaching the hypervisor, leaving
+ * request fields and output sentinels intact.
+ */
+TEST_F(mshv_range, range_access_invalid_flags)
+{
+	const __u8 invalid_4k[] = { 3, 7, 11, 12, 13, 14, 15 };
+	const __u8 invalid_large[] = { 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+	__u8 output[8];
+	struct mshv_gpap_range_access_states args = {
+		.range_count = 1,
+		.output_buffer = (uintptr_t)output,
+		.hvcall_status = UINT64_MAX,
+	};
+	unsigned int range;
+	size_t i;
+
+	memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+	for (range = MSHV_GPAP_ACCESS_RANGE_4K;
+	     range < MSHV_GPAP_ACCESS_RANGE_COUNT; range++) {
+		const __u8 *flags = range ? invalid_large : invalid_4k;
+		size_t count = range ? ARRAY_SIZE(invalid_large) : ARRAY_SIZE(invalid_4k);
+
+		for (i = 0; i < count; i++) {
+			args.range_size = range;
+			args.flags = flags[i];
+			gpap_expect_invalid(_metadata, self->partition_fd, &args,
+					    output, sizeof(output));
+		}
+	}
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_INITIALIZE_PARTITION, 0));
+}
+
+/*
+ * Without requiring tracking support, misaligned base PFNs and overflowing
+ * range sequences must return EINVAL for every applicable range size.
+ * Rejection must not modify either userspace buffer or poison the partition.
+ */
+TEST_F(mshv_range, range_access_invalid_ranges)
+{
+	__u8 output[8];
+	struct mshv_gpap_range_access_states args = {
+		.output_buffer = (uintptr_t)output,
+		.hvcall_status = UINT64_MAX,
+	};
+	__u64 range_pages;
+	unsigned int range;
+
+	memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+	for (range = MSHV_GPAP_ACCESS_RANGE_4K;
+	     range < MSHV_GPAP_ACCESS_RANGE_COUNT; range++) {
+		range_pages = 1ULL << (9 * range);
+		args.range_size = range;
+		if (range != MSHV_GPAP_ACCESS_RANGE_4K) {
+			args.range_count = 1;
+			args.gpap_base = 1;
+			gpap_expect_invalid(_metadata, self->partition_fd, &args,
+					    output, sizeof(output));
+			args.gpap_base = range_pages - 1;
+			gpap_expect_invalid(_metadata, self->partition_fd, &args,
+					    output, sizeof(output));
+			args.gpap_base = 0;
+			args.range_count = UINT64_MAX;
+			gpap_expect_invalid(_metadata, self->partition_fd, &args,
+					    output, sizeof(output));
+		}
+		args.gpap_base = UINT64_MAX & ~(range_pages - 1);
+		args.range_count = 2;
+		gpap_expect_invalid(_metadata, self->partition_fd, &args,
+				    output, sizeof(output));
+	}
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_INITIALIZE_PARTITION, 0));
+}
+
+/*
+ * An initialized partition must reject unreadable or partially readable
+ * argument structures with EFAULT, without requiring tracking support.
+ * A subsequent initialize operation must still succeed.
+ */
+TEST_F(mshv_range, range_access_input_fault)
+{
+	void *guard = self->scratch + self->page_size;
+	void *partial = self->scratch + self->page_size - 8;
+
+	expect_ioctl_errno(_metadata, self->partition_fd,
+			   MSHV_GET_GPAP_RANGE_ACCESS, NULL, EFAULT);
+	expect_ioctl_errno(_metadata, self->partition_fd,
+			   MSHV_GET_GPAP_RANGE_ACCESS, guard, EFAULT);
+	expect_ioctl_errno(_metadata, self->partition_fd,
+			   MSHV_GET_GPAP_RANGE_ACCESS, partial, EFAULT);
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_INITIALIZE_PARTITION, 0));
+}
+
+/*
+ * With range tracking and ten mapped 4 KiB pages, seed known states through
+ * the bitmap ioctl and query a nonzero subrange twice. Both queries must
+ * return the expected states and completion count without changing state
+ * or writing outside the output range.
+ */
+TEST_F(mshv_range, range_access_query_4k)
+{
+	const __u8 expected[] = { 0, 0, 1, 1, 0, 3, 3, 0, 0, 0 };
+	__u8 output[10];
+	struct mshv_gpap_range_access_states args = {
+		.range_size = MSHV_GPAP_ACCESS_RANGE_4K,
+		.range_count = 8,
+		.gpap_base = MSHV_TEST_RANGE_BASE + 1,
+		.output_buffer = (uintptr_t)&output[1],
+	};
+	unsigned int pass;
+	size_t i;
+
+	if (!gpap_range_prepare(_metadata, self->partition_fd,
+				&self->memory, ARRAY_SIZE(expected)))
+		SKIP(return, "GPA range access tracking unsupported");
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   ARRAY_SIZE(expected), MSHV_GPAP_ACCESS_TYPE_ACCESSED,
+			   MSHV_GPAP_ACCESS_OP_CLEAR);
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE + 2,
+			   2, MSHV_GPAP_ACCESS_TYPE_ACCESSED, MSHV_GPAP_ACCESS_OP_SET);
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE + 5,
+			   2, MSHV_GPAP_ACCESS_TYPE_DIRTY, MSHV_GPAP_ACCESS_OP_SET);
+	gpap_bitmap_expect(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   expected, ARRAY_SIZE(expected));
+	for (pass = 0; pass < 2; pass++) {
+		memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+		args.hvcall_status = UINT64_MAX;
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_GET_GPAP_RANGE_ACCESS, &args));
+		gpap_expect_completed(_metadata, args.hvcall_status, 8);
+		EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[0]);
+		EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[9]);
+		for (i = 1; i < 9; i++) {
+			EXPECT_EQ(expected[i], output[i] & 3)
+				TH_LOG("query %u PFN %#llx raw state %#x", pass,
+				       (unsigned long long)(args.gpap_base + i - 1),
+				       output[i]);
+		}
+	}
+	gpap_bitmap_expect(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   expected, ARRAY_SIZE(expected));
+}
+
+/*
+ * With tracking enabled and known clean pages, SET/CLEAR updates must affect
+ * only the selected 4 KiB subrange. No-op queries through both interfaces
+ * must confirm each new state and preserve the untouched neighbors.
+ */
+TEST_F(mshv_range, range_access_update_4k)
+{
+	const struct {
+		__u8 flags;
+		__u8 state;
+	} updates[] = {
+		{ MSHV_GPAP_ACCESS_SET_ACCESSED, 1 },
+		{ MSHV_GPAP_ACCESS_SET_ACCESSED | MSHV_GPAP_ACCESS_SET_DIRTY, 3 },
+		{ MSHV_GPAP_ACCESS_CLEAR_DIRTY, 1 },
+		{ MSHV_GPAP_ACCESS_CLEAR_ACCESSED | MSHV_GPAP_ACCESS_CLEAR_DIRTY, 0 },
+	};
+	__u8 expected[6] = {};
+	__u8 output[8];
+	struct mshv_gpap_range_access_states args = {
+		.range_size = MSHV_GPAP_ACCESS_RANGE_4K,
+	};
+	size_t i, j;
+	unsigned int pass;
+
+	if (!gpap_range_prepare(_metadata, self->partition_fd,
+				&self->memory, ARRAY_SIZE(expected)))
+		SKIP(return, "GPA range access tracking unsupported");
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   ARRAY_SIZE(expected), MSHV_GPAP_ACCESS_TYPE_ACCESSED,
+			   MSHV_GPAP_ACCESS_OP_CLEAR);
+	/* Dirty neighbors also detect updates incorrectly clearing the whole region. */
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   1, MSHV_GPAP_ACCESS_TYPE_DIRTY, MSHV_GPAP_ACCESS_OP_SET);
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE + 5,
+			   1, MSHV_GPAP_ACCESS_TYPE_DIRTY, MSHV_GPAP_ACCESS_OP_SET);
+	expected[0] = expected[5] = 3;
+	for (i = 0; i < ARRAY_SIZE(updates); i++) {
+		args.flags = updates[i].flags;
+		args.gpap_base = MSHV_TEST_RANGE_BASE + 2;
+		args.range_count = 2;
+		args.output_buffer = (uintptr_t)&output[1];
+		args.hvcall_status = UINT64_MAX;
+		memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_GET_GPAP_RANGE_ACCESS, &args));
+		gpap_expect_completed(_metadata, args.hvcall_status, 2);
+		EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[0]);
+		for (j = 3; j < sizeof(output); j++) {
+			EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[j])
+				TH_LOG("update %zu wrote beyond completion at byte %zu", i, j);
+		}
+		expected[2] = expected[3] = updates[i].state;
+		args.flags = 0;
+		args.gpap_base = MSHV_TEST_RANGE_BASE;
+		args.range_count = ARRAY_SIZE(expected);
+		for (pass = 0; pass < 2; pass++) {
+			memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+			args.hvcall_status = UINT64_MAX;
+			ASSERT_EQ(0, ioctl(self->partition_fd,
+					   MSHV_GET_GPAP_RANGE_ACCESS, &args));
+			gpap_expect_completed(_metadata, args.hvcall_status,
+					      ARRAY_SIZE(expected));
+			EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[0]);
+			EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[7]);
+			for (j = 0; j < ARRAY_SIZE(expected); j++) {
+				EXPECT_EQ(expected[j], output[j + 1] & 3)
+					TH_LOG("update %zu query %u PFN %#llx raw state %#x",
+					       i, pass,
+					       (unsigned long long)(args.gpap_base + j),
+					       output[j + 1]);
+			}
+		}
+		gpap_bitmap_expect(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+				   expected, ARRAY_SIZE(expected));
+	}
+}
+
+/*
+ * With 4096 tracked pages and distinct states around the batch boundary,
+ * requests below, at, and above the 4095-entry limit must report exact progress.
+ * Only completed bytes may change; continuation must return the final page.
+ */
+TEST_F(mshv_range, range_access_batch_limit)
+{
+	const unsigned int counts[] = {
+		MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE - 1,
+		MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE,
+		MSHV_TEST_RANGE_PAGES,
+	};
+	__u8 output[MSHV_TEST_RANGE_PAGES + 2];
+	__u8 expected[MSHV_TEST_RANGE_PAGES];
+	struct mshv_gpap_range_access_states args = {
+		.range_size = MSHV_GPAP_ACCESS_RANGE_4K,
+	};
+	unsigned int count, completed, written;
+	size_t i, j;
+
+	if (!gpap_range_prepare(_metadata, self->partition_fd,
+				&self->memory, MSHV_TEST_RANGE_PAGES))
+		SKIP(return, "GPA range access tracking unsupported");
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   MSHV_TEST_RANGE_PAGES, MSHV_GPAP_ACCESS_TYPE_ACCESSED,
+			   MSHV_GPAP_ACCESS_OP_CLEAR);
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   MSHV_TEST_RANGE_PAGES - 2, MSHV_GPAP_ACCESS_TYPE_DIRTY,
+			   MSHV_GPAP_ACCESS_OP_SET);
+	gpap_bitmap_update(_metadata, self->partition_fd,
+			   MSHV_TEST_RANGE_BASE + MSHV_TEST_RANGE_PAGES - 2,
+			   1, MSHV_GPAP_ACCESS_TYPE_ACCESSED, MSHV_GPAP_ACCESS_OP_SET);
+	memset(expected, 3, sizeof(expected));
+	expected[MSHV_TEST_RANGE_PAGES - 2] = 1;
+	expected[MSHV_TEST_RANGE_PAGES - 1] = 0;
+	for (i = 0; i < ARRAY_SIZE(counts); i++) {
+		count = counts[i];
+		completed = 0;
+		memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+		while (completed < count) {
+			args.range_count = count - completed;
+			args.gpap_base = MSHV_TEST_RANGE_BASE + completed;
+			args.output_buffer = (uintptr_t)&output[1 + completed];
+			args.hvcall_status = UINT64_MAX;
+			ASSERT_EQ(0, ioctl(self->partition_fd,
+					   MSHV_GET_GPAP_RANGE_ACCESS, &args));
+			written = count - completed;
+			if (written > MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE)
+				written = MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE;
+			gpap_expect_completed(_metadata, args.hvcall_status, written);
+			completed += mshv_test_hv_repcomp(args.hvcall_status);
+			EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[0]);
+			for (j = 0; j < completed; j++) {
+				EXPECT_EQ(expected[j], output[j + 1] & 3)
+					TH_LOG("request %u page %zu", count, j);
+			}
+			for (j = completed + 1; j < sizeof(output); j++) {
+				EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[j])
+					TH_LOG("write beyond completion at byte %zu", j);
+			}
+		}
+	}
+	gpap_bitmap_expect(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   expected, ARRAY_SIZE(expected));
+}
+
+/*
+ * With four mapped, dirty pages, no-op queries into inaccessible or partly
+ * accessible output buffers must fail with EFAULT. A read-only argument
+ * structure must fail on status copyback even after state bytes are copied.
+ * No rollback of partial copies is assumed; a valid query must still work.
+ */
+TEST_F(mshv_range, range_access_output_faults)
+{
+	const __u8 expected[] = { 3, 3, 3, 3 };
+	__u8 output[6];
+	struct mshv_gpap_range_access_states args = {
+		.range_size = MSHV_GPAP_ACCESS_RANGE_4K,
+		.range_count = ARRAY_SIZE(expected),
+		.gpap_base = MSHV_TEST_RANGE_BASE,
+		.hvcall_status = UINT64_MAX,
+	};
+	size_t i;
+
+	if (!gpap_range_prepare(_metadata, self->partition_fd,
+				&self->memory, ARRAY_SIZE(expected)))
+		SKIP(return, "GPA range access tracking unsupported");
+	gpap_bitmap_update(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   ARRAY_SIZE(expected), MSHV_GPAP_ACCESS_TYPE_DIRTY,
+			   MSHV_GPAP_ACCESS_OP_SET);
+	args.output_buffer = (uintptr_t)(self->scratch + self->page_size);
+	expect_ioctl_errno(_metadata, self->partition_fd,
+			   MSHV_GET_GPAP_RANGE_ACCESS, &args, EFAULT);
+	args.output_buffer -= 2;
+	expect_ioctl_errno(_metadata, self->partition_fd,
+			   MSHV_GET_GPAP_RANGE_ACCESS, &args, EFAULT);
+
+	args.output_buffer = (uintptr_t)&output[1];
+	memcpy(self->scratch, &args, sizeof(args));
+	memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+	ASSERT_EQ(0, mprotect(self->scratch, self->page_size, PROT_READ));
+	expect_ioctl_errno(_metadata, self->partition_fd,
+			   MSHV_GET_GPAP_RANGE_ACCESS, self->scratch, EFAULT);
+	EXPECT_EQ(0, memcmp(self->scratch, &args, sizeof(args)));
+	ASSERT_EQ(0, mprotect(self->scratch, self->page_size, PROT_READ | PROT_WRITE));
+	EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[0]);
+	EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[5]);
+	for (i = 0; i < ARRAY_SIZE(expected); i++) {
+		EXPECT_EQ(expected[i], output[i + 1] & 3)
+			TH_LOG("page %zu after failed status copyback", i);
+	}
+
+	memset(output, MSHV_TEST_RANGE_SENTINEL, sizeof(output));
+	args.hvcall_status = UINT64_MAX;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_GET_GPAP_RANGE_ACCESS, &args));
+	gpap_expect_completed(_metadata, args.hvcall_status, ARRAY_SIZE(expected));
+	EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[0]);
+	EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[5]);
+	for (i = 0; i < ARRAY_SIZE(expected); i++) {
+		EXPECT_EQ(expected[i], output[i + 1] & 3)
+			TH_LOG("page %zu after output faults", i);
+	}
+	gpap_bitmap_expect(_metadata, self->partition_fd, MSHV_TEST_RANGE_BASE,
+			   expected, ARRAY_SIZE(expected));
+}
+#endif
 
 TEST_F(mshv, vp_mmap_length)
 {

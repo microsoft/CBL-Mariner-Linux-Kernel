@@ -105,7 +105,7 @@ int create_guest_memfd(int partition_fd, __u64 size, __u64 flags)
 #define HVCALL_SET_PARTITION_PROPERTY			0x0045
 #define HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING	0x00050005
 
-int enable_gpap_tracking(int partition_fd)
+static int set_gpap_tracking(int partition_fd, __u64 config, __u16 *status)
 {
 	struct {
 		__u64 partition_id;
@@ -114,16 +114,68 @@ int enable_gpap_tracking(int partition_fd)
 		__u64 property_value;
 	} input = {
 		.property_code = HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING,
-		.property_value = 1,
+		.property_value = config,
 	};
 	struct mshv_root_hvcall hvcall = {
 		.code = HVCALL_SET_PARTITION_PROPERTY,
 		.in_sz = sizeof(input),
 		.in_ptr = (uintptr_t)&input,
 	};
+	int ret;
 
 	/* The kernel fills in the partition id for a partition fd */
-	return ioctl(partition_fd, MSHV_ROOT_HVCALL, &hvcall);
+	ret = ioctl(partition_fd, MSHV_ROOT_HVCALL, &hvcall);
+	if (status)
+		*status = hvcall.status;
+	return ret;
+}
+
+int enable_gpap_tracking(int partition_fd, __u16 *status)
+{
+	return set_gpap_tracking(partition_fd, 1, status);
+}
+
+bool gpap_tracking_status_unsupported(__u16 status)
+{
+	/* Unknown property, property value out of range, or feature unavailable. */
+	return status == 0x9 || status == 0xa || status == 0x1e;
+}
+
+#if defined(MSHV_GET_GPAP_RANGE_ACCESS)
+int enable_gpap_range_tracking(int partition_fd, __u16 *status)
+{
+	/*
+	 * hv_partition_page_access_tracking_config in hyperv/hvhdk_mini.h:
+	 * enabled = 1, small-page granularity = 0, range_enabled = 1.
+	 */
+	return set_gpap_tracking(partition_fd, (1ULL << 0) | (1ULL << 3),
+				 status);
+}
+#endif
+
+int mshv_test_memory_map(int partition_fd, struct mshv_test_memory *memory,
+			 bool prefault)
+{
+	int saved_errno;
+
+	memory->registered = false;
+	memory->addr = mmap(NULL, memory->region.size, PROT_READ | PROT_WRITE,
+			    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (memory->addr == MAP_FAILED)
+		return -1;
+	if (prefault)
+		memset(memory->addr, 0, memory->region.size);
+	memory->region.userspace_addr = (uintptr_t)memory->addr;
+	if (ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory->region)) {
+		saved_errno = errno;
+		munmap(memory->addr, memory->region.size);
+		memory->addr = MAP_FAILED;
+		memory->region.userspace_addr = 0;
+		errno = saved_errno;
+		return -1;
+	}
+	memory->registered = true;
+	return 0;
 }
 
 /*

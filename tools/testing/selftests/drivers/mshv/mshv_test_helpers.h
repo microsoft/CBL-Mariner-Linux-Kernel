@@ -50,6 +50,139 @@ static inline void expect_cloexec(struct __test_metadata *_metadata, int fd)
 	EXPECT_NE(0, flags & FD_CLOEXEC);
 }
 
+#if defined(MSHV_GET_GPAP_RANGE_ACCESS)
+#define MSHV_TEST_RANGE_SENTINEL	0xa5
+#define MSHV_TEST_RANGE_BASE	0x100
+#define MSHV_TEST_RANGE_PAGES	(MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE + 1)
+
+static inline void gpap_expect_completed(struct __test_metadata *_metadata,
+					 __u64 status, unsigned int count)
+{
+	ASSERT_EQ(0U, mshv_test_hv_result(status))
+		TH_LOG("range hypercall status=%#llx", (unsigned long long)status);
+	ASSERT_EQ(count, mshv_test_hv_repcomp(status));
+}
+
+static inline bool gpap_range_prepare(struct __test_metadata *_metadata,
+				      int fd, struct mshv_test_memory *memory,
+				      size_t pages)
+{
+	struct mshv_gpap_range_access_states args = {
+		.range_size = MSHV_GPAP_ACCESS_RANGE_4K,
+		.range_count = 1,
+		.gpap_base = MSHV_TEST_RANGE_BASE,
+		.hvcall_status = UINT64_MAX,
+	};
+	__u16 status;
+	__u8 state;
+	int ret, error;
+
+	ret = enable_gpap_range_tracking(fd, &status);
+	error = errno;
+	/*
+	 * Only explicit unsupported configuration results justify a skip:
+	 * unknown property, property value out of range, feature unavailable.
+	 * Generic invalid-parameter and operation-denied errors must fail.
+	 */
+	if (ret < 0 && gpap_tracking_status_unsupported(status)) {
+		TH_LOG("range tracking configuration unsupported: status=%#x errno=%d",
+		       status, error);
+		return false;
+	}
+	ASSERT_EQ(0, ret)
+		TH_LOG("enabling range tracking: status=%#x errno=%d (%s)",
+		       status, error, strerror(error));
+	ASSERT_EQ(0, status);
+
+	memory->region = (struct mshv_user_mem_region) {
+		.size = pages * MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_RANGE_BASE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	ASSERT_EQ(0, mshv_test_memory_map(fd, memory, true))
+		TH_LOG("mapping tracking memory: %s", strerror(errno));
+	args.output_buffer = (uintptr_t)&state;
+	ret = ioctl(fd, MSHV_GET_GPAP_RANGE_ACCESS, &args);
+	error = errno;
+	/* Invalid hypercall code or unavailable feature, with no completions. */
+	if (ret < 0 && !mshv_test_hv_repcomp(args.hvcall_status) &&
+	    (mshv_test_hv_result(args.hvcall_status) == 0x2 ||
+	     mshv_test_hv_result(args.hvcall_status) == 0x1e)) {
+		TH_LOG("range query unsupported: status=%#llx errno=%d",
+		       (unsigned long long)args.hvcall_status, error);
+		return false;
+	}
+	ASSERT_EQ(0, ret)
+		TH_LOG("range query probe: status=%#llx errno=%d (%s)",
+		       (unsigned long long)args.hvcall_status, error, strerror(error));
+	gpap_expect_completed(_metadata, args.hvcall_status, 1);
+	return true;
+}
+
+static inline void gpap_expect_invalid(struct __test_metadata *_metadata,
+				       int fd,
+				       struct mshv_gpap_range_access_states *args,
+				       const __u8 *output, size_t size)
+{
+	struct mshv_gpap_range_access_states before = *args;
+	size_t i;
+
+	expect_ioctl_errno(_metadata, fd, MSHV_GET_GPAP_RANGE_ACCESS, args, EINVAL);
+	EXPECT_EQ(0, memcmp(&before, args, sizeof(before)));
+	for (i = 0; i < size; i++) {
+		EXPECT_EQ(MSHV_TEST_RANGE_SENTINEL, output[i])
+			TH_LOG("rejected request modified output byte %zu", i);
+	}
+}
+#endif
+
+#define MSHV_TEST_BITMAP_PAGES	4096
+
+static inline void gpap_bitmap_update(struct __test_metadata *_metadata, int fd,
+				      __u64 base, __u64 count,
+				      __u8 type, __u8 op)
+{
+	__u8 bitmap[(MSHV_TEST_BITMAP_PAGES + 7) / 8] = {};
+	struct mshv_gpap_access_bitmap args = {
+		.access_type = type,
+		.access_op = op,
+		.page_count = count,
+		.gpap_base = base,
+		.bitmap_ptr = (uintptr_t)bitmap,
+	};
+
+	ASSERT_LE(count, (__u64)MSHV_TEST_BITMAP_PAGES);
+	ASSERT_EQ(0, ioctl(fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args))
+		TH_LOG("setting bitmap baseline: %s", strerror(errno));
+}
+
+static inline void gpap_bitmap_expect(struct __test_metadata *_metadata, int fd,
+				      __u64 base, const __u8 *expected,
+				      size_t count)
+{
+	__u8 bitmap[(MSHV_TEST_BITMAP_PAGES + 7) / 8];
+	struct mshv_gpap_access_bitmap args = {
+		.access_op = MSHV_GPAP_ACCESS_OP_NOOP,
+		.page_count = count,
+		.gpap_base = base,
+		.bitmap_ptr = (uintptr_t)bitmap,
+	};
+	size_t i;
+
+	ASSERT_LE(count, (size_t)MSHV_TEST_BITMAP_PAGES);
+	for (args.access_type = MSHV_GPAP_ACCESS_TYPE_ACCESSED;
+	     args.access_type <= MSHV_GPAP_ACCESS_TYPE_DIRTY; args.access_type++) {
+		memset(bitmap, 0xa5, sizeof(bitmap));
+		ASSERT_EQ(0, ioctl(fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
+		for (i = 0; i < count; i++) {
+			EXPECT_EQ((expected[i] >> args.access_type) & 1,
+				  (bitmap[i / 8] >> (i % 8)) & 1)
+				TH_LOG("page %zu PFN %#llx access type %u",
+				       i, (unsigned long long)(base + i), args.access_type);
+		}
+	}
+}
+
 #if defined(__x86_64__)
 static inline void cow_setup_vp(struct __test_metadata *_metadata, int vp_fd)
 {

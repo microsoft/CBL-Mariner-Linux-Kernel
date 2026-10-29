@@ -125,10 +125,12 @@ int mshv_test_vp_init(struct mshv_test_vp *vp,
 		      struct mshv_test_vm *vm, __u32 index,
 		      __u64 entry_gpa, __u64 control_gpa)
 {
-	struct mshv_user_mem_region mem = {
-		.size = MSHV_HV_PAGE_SIZE,
-		.guest_pfn = control_gpa / MSHV_HV_PAGE_SIZE,
-		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = MSHV_HV_PAGE_SIZE,
+			.guest_pfn = control_gpa / MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
 	};
 	struct mshv_create_vp create = { .vp_index = index };
 	int saved_errno;
@@ -141,16 +143,11 @@ int mshv_test_vp_init(struct mshv_test_vp *vp,
 		errno = EINVAL;
 		return -1;
 	}
-	vp->control = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
-			   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (vp->control == MAP_FAILED)
-		return -1;
 	/* Scrub tests must not depend on first-touch guest memory faults. */
-	memset(vp->control, 0, mem.size);
-	mem.userspace_addr = (uintptr_t)vp->control;
-	if (ioctl(vm->partition_fd, MSHV_SET_GUEST_MEMORY, &mem))
-		goto fail;
-	vp->control_registered = true;
+	if (mshv_test_memory_map(vm->partition_fd, &memory, true))
+		return -1;
+	vp->control = memory.addr;
+	vp->control_registered = memory.registered;
 	vp->fd = ioctl(vm->partition_fd, MSHV_CREATE_VP, &create);
 	if (vp->fd < 0 || mshv_test_vp_setup(vp->fd, entry_gpa, control_gpa))
 		goto fail;

@@ -47,8 +47,34 @@ int create_cow_file(void);
 int create_guest_memfd(int partition_fd, __u64 size, __u64 flags);
 #endif
 
-int enable_gpap_tracking(int partition_fd);
+int enable_gpap_tracking(int partition_fd, __u16 *status);
 bool gpap_tracking_unsupported(int err);
+bool gpap_tracking_status_unsupported(__u16 status);
+
+struct mshv_test_memory {
+	struct mshv_user_mem_region region;
+	void *addr;
+	bool registered;
+};
+
+/* prefault touches every page before registration; otherwise leave it demand-paged. */
+int mshv_test_memory_map(int partition_fd, struct mshv_test_memory *memory,
+			 bool prefault);
+
+#if defined(MSHV_GET_GPAP_RANGE_ACCESS)
+int enable_gpap_range_tracking(int partition_fd, __u16 *status);
+
+/* Hypercall result and repetition fields from asm-generic/hyperv-tlfs.h. */
+static inline unsigned int mshv_test_hv_result(__u64 status)
+{
+	return status & 0xffff;
+}
+
+static inline unsigned int mshv_test_hv_repcomp(__u64 status)
+{
+	return (status >> 32) & 0xfff;
+}
+#endif
 
 #if defined(__x86_64__)
 #define MSHV_TEST_ACCESS_READ		0
