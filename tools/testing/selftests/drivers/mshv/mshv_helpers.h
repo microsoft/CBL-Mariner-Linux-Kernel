@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef MSHV_SELFTEST_HELPERS_H
+#define MSHV_SELFTEST_HELPERS_H
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "guest.h"
+
+/*
+ * mshv.h references a non-UAPI Hyper-V SNP type. Mirror its packed wire
+ * layout from include/hyperv/hvhdk_mini.h; these tests do not use SNP.
+ */
+union hv_partition_complete_isolated_import_data {
+	__u64 reserved;
+	struct {
+		__u8 id_block[96];
+		__u8 id_auth_info[4096];
+		__u8 host_data[32];
+		__u8 id_block_enabled;
+		__u8 author_key_enabled;
+	} __attribute__((packed)) psp_parameters;
+} __attribute__((packed));
+
+#include <linux/mshv.h>
+
+#define MSHV_PATH "/dev/mshv"
+
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#endif
+
+struct irqfd_writer {
+	pthread_barrier_t *barrier;
+	int event_fd;
+	int error;
+	int iterations;
+};
+
+void *write_irqfd(void *data);
+int create_partition(int mshv_fd, __u64 flags);
+int create_initialized_partition(int mshv_fd, __u64 flags);
+int create_cow_file(void);
+
+#if defined(MSHV_CREATE_GUEST_MEMFD) && defined(MSHV_SET_GUEST_MEMFD_REGION)
+int create_guest_memfd(int partition_fd, __u64 size, __u64 flags);
+#endif
+
+int enable_gpap_tracking(int partition_fd);
+bool gpap_tracking_unsupported(int err);
+
+#if defined(__x86_64__)
+#define MSHV_TEST_ACCESS_READ		0
+#define MSHV_TEST_ACCESS_WRITE		1
+
+struct mshv_test_vm {
+	int partition_fd;
+	void *code;
+	__u64 code_gpa;
+};
+
+int mshv_test_vm_init(struct mshv_test_vm *vm, int mshv_fd);
+int mshv_test_vm_load_program(struct mshv_test_vm *vm,
+			      const struct mshv_test_program *program,
+			      __u64 code_gpa);
+int mshv_test_vm_install_io_intercept(struct mshv_test_vm *vm);
+int mshv_test_vm_destroy(struct mshv_test_vm *vm);
+int64_t mshv_test_now_ms(void);
+#endif
+
+#endif

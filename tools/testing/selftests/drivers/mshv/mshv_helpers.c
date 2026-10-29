@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "mshv_helpers.h"
+
+void *write_irqfd(void *data)
+{
+	struct irqfd_writer *writer = data;
+	__u64 value = 1;
+	int i;
+
+	pthread_barrier_wait(writer->barrier);
+	for (i = 0; i < writer->iterations; i++) {
+		if (write(writer->event_fd, &value, sizeof(value)) < 0) {
+			writer->error = errno;
+			break;
+		}
+		sched_yield();
+	}
+
+	return NULL;
+}
+
+int create_partition(int mshv_fd, __u64 flags)
+{
+	struct mshv_create_partition args = {
+		.pt_flags = flags,
+	};
+
+	return ioctl(mshv_fd, MSHV_CREATE_PARTITION, &args);
+}
+
+int create_initialized_partition(int mshv_fd, __u64 flags)
+{
+	int partition_fd;
+	int saved_errno;
+
+	partition_fd = create_partition(mshv_fd, flags);
+	if (partition_fd < 0)
+		return -1;
+
+	if (!ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL))
+		return partition_fd;
+
+	saved_errno = errno;
+	close(partition_fd);
+	errno = saved_errno;
+	return -1;
+}
+
+int create_cow_file(void)
+{
+	char path[] = "/tmp/mshv-cow-XXXXXX";
+	int fd, saved_errno;
+
+	fd = mkostemp(path, O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+
+	/* Keep the file alive through its fd, with no pathname left to clean up. */
+	if (unlink(path))
+		goto fail;
+
+	/* Extending a new file supplies exactly two zero-filled 4 KiB pages. */
+	if (ftruncate(fd, 2 * MSHV_HV_PAGE_SIZE))
+		goto fail;
+
+	return fd;
+
+fail:
+	saved_errno = errno;
+	close(fd);
+	errno = saved_errno;
+	return -1;
+}
+
+#if defined(MSHV_CREATE_GUEST_MEMFD) && defined(MSHV_SET_GUEST_MEMFD_REGION)
+int create_guest_memfd(int partition_fd, __u64 size, __u64 flags)
+{
+	struct mshv_create_guest_memfd args = {
+		.size = size,
+		.flags = flags,
+	};
+
+	return ioctl(partition_fd, MSHV_CREATE_GUEST_MEMFD, &args);
+}
+#endif
+
+/*
+ * The hypervisor rejects HVCALL_GET_GPA_PAGES_ACCESS_STATES with
+ * HV_STATUS_OPERATION_DENIED - surfaced by the driver as -EIO - for every
+ * access flag combination, including a pure query, until GPA page access
+ * tracking is enabled for the partition. The property defaults to 0 and must
+ * be set after MSHV_INITIALIZE_PARTITION. Neither code is exported to
+ * userspace, so spell them out here.
+ */
+#define HVCALL_SET_PARTITION_PROPERTY			0x0045
+#define HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING	0x00050005
+
+int enable_gpap_tracking(int partition_fd)
+{
+	struct {
+		__u64 partition_id;
+		__u32 property_code;
+		__u32 pad;
+		__u64 property_value;
+	} input = {
+		.property_code = HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING,
+		.property_value = 1,
+	};
+	struct mshv_root_hvcall hvcall = {
+		.code = HVCALL_SET_PARTITION_PROPERTY,
+		.in_sz = sizeof(input),
+		.in_ptr = (uintptr_t)&input,
+	};
+
+	/* The kernel fills in the partition id for a partition fd */
+	return ioctl(partition_fd, MSHV_ROOT_HVCALL, &hvcall);
+}
+
+/*
+ * Not every hypervisor build - or every partition configuration - supports
+ * GPA page access tracking. An unsupported property is rejected before the
+ * hypervisor ever looks at the value, so treat only the unambiguous
+ * "unsupported" errnos as a reason to skip; everything else is a real bug and
+ * must fail the test.
+ */
+bool gpap_tracking_unsupported(int err)
+{
+	return err == EINVAL || err == EOPNOTSUPP;
+}
+
+#if defined(__x86_64__)
+int mshv_test_vm_init(struct mshv_test_vm *vm, int mshv_fd)
+{
+	vm->code = MAP_FAILED;
+	vm->partition_fd = create_initialized_partition(mshv_fd,
+						1ULL << MSHV_PT_BIT_LAPIC);
+	return vm->partition_fd < 0 ? -1 : 0;
+}
+
+/*
+ * Load a test program into the guest's memory at the specified GPA.
+ */
+int mshv_test_vm_load_program(struct mshv_test_vm *vm,
+			      const struct mshv_test_program *program,
+			      __u64 code_gpa)
+{
+	struct mshv_user_mem_region mem = {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = code_gpa / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_EXECUTABLE,
+	};
+	int saved_errno;
+
+	if (!program->size || program->size > mem.size ||
+	    code_gpa >= 0x100000 || code_gpa % MSHV_HV_PAGE_SIZE ||
+	    vm->code != MAP_FAILED) {
+		errno = EINVAL;
+		return -1;
+	}
+	vm->code = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (vm->code == MAP_FAILED)
+		return -1;
+	memcpy(vm->code, program->start, program->size);
+	mem.userspace_addr = (uintptr_t)vm->code;
+	if (ioctl(vm->partition_fd, MSHV_SET_GUEST_MEMORY, &mem)) {
+		saved_errno = errno;
+		munmap(vm->code, mem.size);
+		vm->code = MAP_FAILED;
+		errno = saved_errno;
+		return -1;
+	}
+	vm->code_gpa = code_gpa;
+	return 0;
+}
+
+/* Install an I/O intercept for the test VM at the specified I/O port
+   MSHV_TEST_IO_PORT for both read and write accesses */
+int mshv_test_vm_install_io_intercept(struct mshv_test_vm *vm)
+{
+	struct mshv_install_intercept intercept = {
+		.access_type_mask = (1U << MSHV_TEST_ACCESS_READ) |
+				    (1U << MSHV_TEST_ACCESS_WRITE),
+		.intercept_type = 0,
+		.intercept_parameter = MSHV_TEST_IO_PORT,
+	};
+
+	return ioctl(vm->partition_fd, MSHV_INSTALL_INTERCEPT, &intercept);
+}
+
+int mshv_test_vm_destroy(struct mshv_test_vm *vm)
+{
+	int error = 0;
+
+	if (vm->partition_fd >= 0 && close(vm->partition_fd))
+		error = errno;
+	vm->partition_fd = -1;
+	if (vm->code != MAP_FAILED && munmap(vm->code, MSHV_HV_PAGE_SIZE) &&
+	    !error)
+		error = errno;
+	vm->code = MAP_FAILED;
+	if (error)
+		errno = error;
+	return error ? -1 : 0;
+}
+
+/*
+ * Return the current time in milliseconds since an unspecified starting point.
+ */
+int64_t mshv_test_now_ms(void)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return -1;
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+#endif

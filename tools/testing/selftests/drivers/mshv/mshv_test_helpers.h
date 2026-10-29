@@ -1,0 +1,218 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef MSHV_SELFTEST_TEST_HELPERS_H
+#define MSHV_SELFTEST_TEST_HELPERS_H
+
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include "../../kselftest_harness.h"
+#include "mshv_vp.h"
+
+static inline void expect_ioctl_errno(struct __test_metadata *_metadata, int fd,
+				      unsigned long request, void *arg,
+				      int expected_errno)
+{
+	int ret;
+
+	errno = 0;
+	ret = ioctl(fd, request, arg);
+	EXPECT_EQ(-1, ret);
+	EXPECT_EQ(expected_errno, errno);
+}
+
+/*
+ * MSHV_CREATE_PARTITION returns a partition fd on success, so a negative
+ * subcase that unexpectedly succeeds would leak a live partition. Close it.
+ */
+static inline void expect_create_partition_einval(struct __test_metadata *_metadata,
+						  int mshv_fd, void *args)
+{
+	int ret;
+
+	errno = 0;
+	ret = ioctl(mshv_fd, MSHV_CREATE_PARTITION, args);
+	EXPECT_EQ(-1, ret);
+	EXPECT_EQ(EINVAL, errno);
+
+	if (ret >= 0)
+		close(ret);
+}
+
+static inline void expect_cloexec(struct __test_metadata *_metadata, int fd)
+{
+	int flags;
+
+	flags = fcntl(fd, F_GETFD);
+	ASSERT_GE(flags, 0);
+	EXPECT_NE(0, flags & FD_CLOEXEC);
+}
+
+#if defined(__x86_64__)
+static inline void cow_setup_vp(struct __test_metadata *_metadata, int vp_fd)
+{
+	ASSERT_EQ(0, mshv_test_vp_setup(vp_fd, MSHV_HV_PAGE_SIZE, 0))
+		TH_LOG("setting real-mode registers failed: %s", strerror(errno));
+}
+
+static inline void cow_run_guest(struct __test_metadata *_metadata, int vp_fd,
+				 __u64 rip, __u32 expected_type,
+				 struct mshv_run_vp *run)
+{
+	__u32 message_type;
+
+	ASSERT_EQ(0, mshv_test_vp_set_entry(vp_fd, MSHV_HV_PAGE_SIZE + rip));
+	memset(run, 0, sizeof(*run));
+	ASSERT_EQ(0, ioctl(vp_fd, MSHV_RUN_VP, run))
+		TH_LOG("running COW guest failed: %s", strerror(errno));
+	memcpy(&message_type, run->msg_buf, sizeof(message_type));
+	ASSERT_EQ(expected_type, message_type)
+		TH_LOG("unexpected guest exit %#x at entry RIP %#llx",
+		       message_type, (unsigned long long)rip);
+}
+
+static inline void cow_expect_guest_value(struct __test_metadata *_metadata,
+					  int vp_fd, __u32 expected)
+{
+	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_RAX };
+	struct mshv_vp_registers args = {
+		.count = 1,
+		.regs = &reg,
+	};
+	struct mshv_run_vp run;
+
+	cow_run_guest(_metadata, vp_fd, 0, MSHV_TEST_IO_INTERCEPT, &run);
+	ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args));
+	ASSERT_EQ(expected, (__u32)reg.value.reg64);
+}
+
+static inline void mshv_test_log_exit(struct __test_metadata *_metadata,
+				      const struct mshv_run_vp *exit)
+{
+	struct mshv_test_memory_exit memory;
+
+	memcpy(&memory, exit->msg_buf, sizeof(memory));
+	TH_LOG("guest exit type=%#x payload_size=%u",
+	       memory.message_type, memory.payload_size);
+	if ((memory.message_type == MSHV_TEST_UNMAPPED_GPA ||
+	     memory.message_type == MSHV_TEST_GPA_INTERCEPT) &&
+	    memory.payload_size >= sizeof(memory.payload))
+		TH_LOG("VP%u memory exit: access=%u GPA=%#llx GVA=%#llx CS.base=%#llx RIP=%#llx",
+		       memory.payload.vp_index, memory.payload.access_type,
+		       (unsigned long long)memory.payload.gpa,
+		       (unsigned long long)memory.payload.gva,
+		       (unsigned long long)memory.payload.cs.base,
+		       (unsigned long long)memory.payload.rip);
+}
+
+static inline void mshv_test_expect_loop_started(struct __test_metadata *_metadata,
+						 struct mshv_test_runner *runner)
+{
+	int ret = mshv_test_loop_wait_started(runner, 2000);
+	int error = errno;
+
+	ASSERT_EQ(0, ret) {
+		TH_LOG("waiting for guest loop: %s", strerror(error));
+		if (__atomic_load_n(&runner->done, __ATOMIC_ACQUIRE)) {
+			TH_LOG("RUN returned %d, errno=%d (%s)", runner->result,
+			       runner->error, strerror(runner->error));
+			if (!runner->result)
+				mshv_test_log_exit(_metadata, &runner->exit);
+		} else {
+			TH_LOG("RUN is still active; guest startup was not observed");
+		}
+	}
+}
+
+static inline void mshv_test_expect_io(struct __test_metadata *_metadata,
+				       struct mshv_test_vp *vp,
+				       const struct mshv_run_vp *exit)
+{
+	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_RAX };
+	struct mshv_vp_registers args = { .count = 1, .regs = &reg };
+	__u32 message_type;
+
+	memcpy(&message_type, exit->msg_buf, sizeof(message_type));
+	ASSERT_EQ(MSHV_TEST_IO_INTERCEPT, message_type) {
+		TH_LOG("expected I/O exit %u, control GPA=%#llx",
+		       vp->expected_exits + 1,
+		       (unsigned long long)vp->control_gpa);
+		mshv_test_log_exit(_metadata, exit);
+	}
+	ASSERT_EQ(0, ioctl(vp->fd, MSHV_GET_VP_REGISTERS, &args));
+	ASSERT_EQ(MSHV_TEST_IO_VALUE, (__u8)reg.value.reg64);
+	vp->expected_exits++;
+	ASSERT_EQ(vp->expected_exits,
+		  __atomic_load_n(&vp->control->exits, __ATOMIC_ACQUIRE));
+}
+
+/* Load the guest program into the VM and install I/O intercepts. */
+static inline void scrub_load_program(struct __test_metadata *_metadata,
+				      struct mshv_test_vm *vm, bool loop)
+{
+	struct mshv_test_program program = {
+		.start = loop ? mshv_guest_loop_start : mshv_guest_io_start,
+		.size = loop ? (size_t)(mshv_guest_loop_end - mshv_guest_loop_start) :
+			       (size_t)(mshv_guest_io_end - mshv_guest_io_start),
+	};
+
+	ASSERT_EQ(0, mshv_test_vm_load_program(vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(vm));
+}
+
+static inline void scrub_expect_vp_state(struct __test_metadata *_metadata, int vp_fd)
+{
+	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_RIP };
+	struct mshv_vp_registers args = { .count = 1, .regs = &reg };
+
+	ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args));
+}
+
+static inline void scrub_expect_busy(struct __test_metadata *_metadata,
+				     struct mshv_test_vm *vm,
+				     struct mshv_test_runner *runner)
+{
+	int64_t start = mshv_test_now_ms(), now;
+	int ret, error;
+
+	ASSERT_GE(start, 0);
+	do {
+		ASSERT_EQ(0, __atomic_load_n(&runner->done, __ATOMIC_ACQUIRE));
+		ret = ioctl(vm->partition_fd, MSHV_SCRUB_PARTITION, 0);
+		error = errno;
+		if (ret < 0 && error == EBUSY)
+			return;
+		ASSERT_EQ(0, ret)
+			TH_LOG("unexpected scrub error: %s", strerror(error));
+		usleep(1000);
+		now = mshv_test_now_ms();
+		ASSERT_GE(now, 0);
+	} while (now - start < 2000);
+	ASSERT_TRUE(false) TH_LOG("did not observe scrub overlapping RUN");
+}
+
+static inline void scrub_stop_and_resume(struct __test_metadata *_metadata,
+					 struct mshv_test_vm *vm,
+					 struct mshv_test_runner *runner)
+{
+	struct mshv_test_vp *vp = runner->vp;
+	struct mshv_run_vp exit;
+
+	ASSERT_EQ(0, mshv_test_loop_stop_and_join(runner, 2000))
+		TH_LOG("stopping guest loop: %s", strerror(errno));
+	ASSERT_EQ(0, runner->result)
+		TH_LOG("guest RUN failed: %s", strerror(runner->error));
+	mshv_test_expect_io(_metadata, vp, &runner->exit);
+	ASSERT_EQ(0, ioctl(vm->partition_fd, MSHV_SCRUB_PARTITION, 0));
+	__atomic_store_n(&vp->control->started, 0, __ATOMIC_RELEASE);
+	/* Keep stop set, so the restarted loop immediately exits through I/O. */
+	ASSERT_EQ(0, mshv_test_vp_setup(vp->fd, vm->code_gpa, vp->control_gpa));
+	ASSERT_EQ(0, mshv_test_vp_run(vp->fd, &exit));
+	mshv_test_expect_io(_metadata, vp, &exit);
+	ASSERT_EQ(1U, __atomic_load_n(&vp->control->started, __ATOMIC_ACQUIRE));
+}
+#endif
+
+#endif

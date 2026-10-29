@@ -1,1 +1,4 @@
 /mshv
+/guest_x86.o
+/mshv_helpers.o
+/mshv_vp.o

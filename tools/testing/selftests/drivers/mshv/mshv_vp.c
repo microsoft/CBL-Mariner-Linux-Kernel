@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <errno.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "mshv_vp.h"
+
+#if defined(__x86_64__)
+int mshv_test_vp_set_entry(int vp_fd, __u64 entry_gpa)
+{
+	struct hv_register_assoc regs[] = {
+		{
+			.name = MSHV_TEST_REG_RIP,
+			.value.reg64 = entry_gpa & (MSHV_HV_PAGE_SIZE - 1),
+		},
+		{
+			.name = MSHV_TEST_REG_CS,
+			.value.segment = {
+				.base = entry_gpa & ~(MSHV_HV_PAGE_SIZE - 1ULL),
+				.limit = 0xffff,
+				.selector = (entry_gpa &
+					     ~(MSHV_HV_PAGE_SIZE - 1ULL)) >> 4,
+				.attributes = 0x9b,
+			},
+		},
+	};
+	struct mshv_vp_registers args = {
+		.count = ARRAY_SIZE(regs),
+		.regs = regs,
+	};
+
+	if (entry_gpa >= 0x100000) {
+		errno = EINVAL;
+		return -1;
+	}
+	return ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args);
+}
+
+int mshv_test_vp_setup(int vp_fd, __u64 entry_gpa, __u64 data_gpa)
+{
+	struct hv_register_assoc regs[] = {
+		{ .name = MSHV_TEST_REG_CR0, .value.reg64 = 0x60000010 },
+		{ .name = MSHV_TEST_REG_CR3 },
+		{ .name = MSHV_TEST_REG_CR4 },
+		{ .name = MSHV_TEST_REG_EFER },
+		{ .name = MSHV_TEST_REG_RFLAGS, .value.reg64 = 2 },
+		{
+			.name = MSHV_TEST_REG_RIP,
+			.value.reg64 = entry_gpa & (MSHV_HV_PAGE_SIZE - 1),
+		},
+		{
+			.name = MSHV_TEST_REG_CS,
+			.value.segment = {
+				.base = entry_gpa & ~(MSHV_HV_PAGE_SIZE - 1ULL),
+				.limit = 0xffff,
+				.selector = (entry_gpa &
+					     ~(MSHV_HV_PAGE_SIZE - 1ULL)) >> 4,
+				.attributes = 0x9b,
+			},
+		},
+		{ .name = MSHV_TEST_REG_ES },
+		{ .name = MSHV_TEST_REG_SS },
+		{ .name = MSHV_TEST_REG_DS },
+		{ .name = MSHV_TEST_REG_FS },
+		{ .name = MSHV_TEST_REG_GS },
+		/* Non-bootstrap VPs must also leave startup suspend. */
+		{ .name = MSHV_TEST_REG_INTERNAL_ACTIVITY_STATE },
+	};
+	struct mshv_vp_registers args = {
+		.count = ARRAY_SIZE(regs),
+		.regs = regs,
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		if (regs[i].name < MSHV_TEST_REG_ES ||
+		    regs[i].name > MSHV_TEST_REG_GS ||
+		    regs[i].name == MSHV_TEST_REG_CS)
+			continue;
+		regs[i].value.segment.base = data_gpa;
+		regs[i].value.segment.limit = 0xffff;
+		regs[i].value.segment.selector = data_gpa >> 4;
+		regs[i].value.segment.attributes = 0x93;
+	}
+
+	if (entry_gpa >= 0x100000 || data_gpa >= 0x100000 ||
+	    (data_gpa & 0xf)) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	return ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args);
+}
+
+int mshv_test_vp_destroy(struct mshv_test_vp *vp)
+{
+	struct mshv_user_mem_region mem = {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = vp->control_gpa / MSHV_HV_PAGE_SIZE,
+		.userspace_addr = (uintptr_t)vp->control,
+		.flags = 1U << MSHV_SET_MEM_BIT_UNMAP,
+	};
+	int error = 0;
+
+	if (vp->fd >= 0 && close(vp->fd))
+		error = errno;
+	vp->fd = -1;
+	if (vp->control_registered &&
+	    ioctl(vp->vm->partition_fd, MSHV_SET_GUEST_MEMORY, &mem) && !error)
+		error = errno;
+	vp->control_registered = false;
+	if (vp->control != MAP_FAILED &&
+	    munmap(vp->control, MSHV_HV_PAGE_SIZE) && !error)
+		error = errno;
+	vp->control = MAP_FAILED;
+	if (error)
+		errno = error;
+	return error ? -1 : 0;
+}
+
+int mshv_test_vp_init(struct mshv_test_vp *vp,
+		      struct mshv_test_vm *vm, __u32 index,
+		      __u64 entry_gpa, __u64 control_gpa)
+{
+	struct mshv_user_mem_region mem = {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = control_gpa / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	struct mshv_create_vp create = { .vp_index = index };
+	int saved_errno;
+
+	*vp = (struct mshv_test_vp) {
+		.vm = vm, .fd = -1, .control = MAP_FAILED,
+		.control_gpa = control_gpa,
+	};
+	if (control_gpa >= 0x100000 || control_gpa % MSHV_HV_PAGE_SIZE) {
+		errno = EINVAL;
+		return -1;
+	}
+	vp->control = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
+			   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (vp->control == MAP_FAILED)
+		return -1;
+	/* Scrub tests must not depend on first-touch guest memory faults. */
+	memset(vp->control, 0, mem.size);
+	mem.userspace_addr = (uintptr_t)vp->control;
+	if (ioctl(vm->partition_fd, MSHV_SET_GUEST_MEMORY, &mem))
+		goto fail;
+	vp->control_registered = true;
+	vp->fd = ioctl(vm->partition_fd, MSHV_CREATE_VP, &create);
+	if (vp->fd < 0 || mshv_test_vp_setup(vp->fd, entry_gpa, control_gpa))
+		goto fail;
+	return 0;
+
+fail:
+	saved_errno = errno;
+	mshv_test_vp_destroy(vp);
+	errno = saved_errno;
+	return -1;
+}
+
+int mshv_test_vp_run(int vp_fd, struct mshv_run_vp *exit)
+{
+	memset(exit, 0, sizeof(*exit));
+	return ioctl(vp_fd, MSHV_RUN_VP, exit);
+}
+
+static void mshv_test_run_interrupt(int signal)
+{
+	(void)signal;
+}
+
+static int mshv_test_run_signal(bool acquire)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static struct sigaction old_action;
+	static unsigned int users;
+	struct sigaction action = { .sa_handler = mshv_test_run_interrupt };
+	int error;
+
+	error = pthread_mutex_lock(&lock);
+	if (error)
+		goto out;
+	sigemptyset(&action.sa_mask);
+	if (acquire) {
+		if (!users && sigaction(SIGUSR1, &action, &old_action))
+			error = errno;
+		else
+			users++;
+	} else {
+		if (users == 1 && sigaction(SIGUSR1, &old_action, NULL))
+			error = errno;
+		users--;
+	}
+	pthread_mutex_unlock(&lock);
+out:
+	if (error)
+		errno = error;
+	return error ? -1 : 0;
+}
+
+static void *mshv_test_run_thread(void *arg)
+{
+	struct mshv_test_runner *runner = arg;
+	sigset_t signals;
+	int error;
+
+	sigemptyset(&signals);
+	sigaddset(&signals, SIGUSR1);
+	error = pthread_sigmask(SIG_UNBLOCK, &signals, NULL);
+	if (error) {
+		runner->result = -1;
+		runner->error = error;
+	} else {
+		runner->result = mshv_test_vp_run(runner->vp->fd, &runner->exit);
+		runner->error = runner->result < 0 ? errno : 0;
+	}
+	__atomic_store_n(&runner->done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+int mshv_test_vp_run_start(struct mshv_test_runner *runner,
+			   struct mshv_test_vp *vp)
+{
+	int error;
+
+	if (runner->active) {
+		errno = EBUSY;
+		return -1;
+	}
+	*runner = (struct mshv_test_runner) { .vp = vp };
+	if (mshv_test_run_signal(true))
+		return -1;
+	__atomic_store_n(&vp->control->stop, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&vp->control->started, 0, __ATOMIC_RELEASE);
+	error = pthread_create(&runner->thread, NULL, mshv_test_run_thread,
+			       runner);
+	if (error) {
+		mshv_test_run_signal(false);
+		errno = error;
+		return -1;
+	}
+	runner->active = true;
+	return 0;
+}
+
+int mshv_test_loop_wait_started(struct mshv_test_runner *runner,
+				unsigned int timeout_ms)
+{
+	int64_t start = mshv_test_now_ms(), now;
+
+	if (start < 0)
+		return -1;
+	do {
+		if (__atomic_load_n(&runner->done, __ATOMIC_ACQUIRE)) {
+			errno = runner->error ? runner->error : EIO;
+			return -1;
+		}
+		if (__atomic_load_n(&runner->vp->control->started,
+				    __ATOMIC_ACQUIRE))
+			return 0;
+		usleep(1000);
+		now = mshv_test_now_ms();
+		if (now < 0)
+			return -1;
+	} while (now - start < timeout_ms);
+	errno = ETIMEDOUT;
+	return -1;
+}
+
+int mshv_test_loop_stop_and_join(struct mshv_test_runner *runner,
+				 unsigned int timeout_ms)
+{
+	int64_t start, now;
+	int error;
+
+	if (!runner->active)
+		return 0;
+	__atomic_store_n(&runner->vp->control->stop, 1, __ATOMIC_RELEASE);
+	start = mshv_test_now_ms();
+	if (start < 0)
+		return -1;
+	while (!__atomic_load_n(&runner->done, __ATOMIC_ACQUIRE)) {
+		now = mshv_test_now_ms();
+		if (now < 0)
+			return -1;
+		if (now - start >= 2LL * timeout_ms) {
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		/* Repeated signals cover a signal arriving just before RUN. */
+		if (now - start >= timeout_ms)
+			pthread_kill(runner->thread, SIGUSR1);
+		usleep(1000);
+	}
+	error = pthread_join(runner->thread, NULL);
+	if (error) {
+		errno = error;
+		return -1;
+	}
+	runner->active = false;
+	return mshv_test_run_signal(false);
+}
+#endif

@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -15,35 +16,18 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <linux/memfd.h>
 #include <linux/falloc.h>
 #include <linux/types.h>
 
-/*
- * mshv.h references a non-UAPI Hyper-V SNP type. Mirror its packed wire
- * layout from include/hyperv/hvhdk_mini.h; these tests do not use SNP.
- */
-union hv_partition_complete_isolated_import_data {
-	__u64 reserved;
-	struct {
-		__u8 id_block[96];
-		__u8 id_auth_info[4096];
-		__u8 host_data[32];
-		__u8 id_block_enabled;
-		__u8 author_key_enabled;
-	} __attribute__((packed)) psp_parameters;
-} __attribute__((packed));
-
-#include <linux/mshv.h>
-
 #include "../../kselftest_harness.h"
+#include "mshv_test_helpers.h"
 
-#define MSHV_PATH "/dev/mshv"
 #define MSHV_INVALID_IOCTL _IO(MSHV_IOCTL, 0xff)
 #define MSHV_TEST_MAX_GSI 4095
-#define MSHV_TEST_COW_VALUE 0x12345678U
 
 TEST(abi_layout)
 {
@@ -102,31 +86,6 @@ struct mshv_test_irq_table {
 	struct mshv_user_irq_entry entries[2];
 };
 
-struct irqfd_writer {
-	pthread_barrier_t *barrier;
-	int event_fd;
-	int error;
-	int iterations;
-};
-
-static void *write_irqfd(void *data)
-{
-	struct irqfd_writer *writer = data;
-	__u64 value = 1;
-	int i;
-
-	pthread_barrier_wait(writer->barrier);
-	for (i = 0; i < writer->iterations; i++) {
-		if (write(writer->event_fd, &value, sizeof(value)) < 0) {
-			writer->error = errno;
-			break;
-		}
-		sched_yield();
-	}
-
-	return NULL;
-}
-
 FIXTURE(mshv)
 {
 	int fd;
@@ -154,89 +113,6 @@ FIXTURE_TEARDOWN(mshv)
 		close(self->fd);
 }
 
-static void expect_ioctl_errno(struct __test_metadata *_metadata, int fd,
-			       unsigned long request, void *arg,
-			       int expected_errno)
-{
-	int ret;
-
-	errno = 0;
-	ret = ioctl(fd, request, arg);
-	EXPECT_EQ(-1, ret);
-	EXPECT_EQ(expected_errno, errno);
-}
-
-/*
- * MSHV_CREATE_PARTITION returns a partition fd on success, so a negative
- * subcase that unexpectedly succeeds would leak a live partition. Close it.
- */
-static void expect_create_partition_einval(struct __test_metadata *_metadata,
-					   int mshv_fd, void *args)
-{
-	int ret;
-
-	errno = 0;
-	ret = ioctl(mshv_fd, MSHV_CREATE_PARTITION, args);
-	EXPECT_EQ(-1, ret);
-	EXPECT_EQ(EINVAL, errno);
-
-	if (ret >= 0)
-		close(ret);
-}
-
-static int create_partition(int mshv_fd, __u64 flags)
-{
-	struct mshv_create_partition args = {
-		.pt_flags = flags,
-	};
-
-	return ioctl(mshv_fd, MSHV_CREATE_PARTITION, &args);
-}
-
-static int create_initialized_partition(int mshv_fd, __u64 flags)
-{
-	int partition_fd;
-	int saved_errno;
-
-	partition_fd = create_partition(mshv_fd, flags);
-	if (partition_fd < 0)
-		return -1;
-
-	if (!ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL))
-		return partition_fd;
-
-	saved_errno = errno;
-	close(partition_fd);
-	errno = saved_errno;
-	return -1;
-}
-
-static int create_cow_file(void)
-{
-	char path[] = "/tmp/mshv-cow-XXXXXX";
-	int fd, saved_errno;
-
-	fd = mkostemp(path, O_CLOEXEC);
-	if (fd < 0)
-		return -1;
-
-	/* Keep the file alive through its fd, with no pathname left to clean up. */
-	if (unlink(path))
-		goto fail;
-
-	/* Extending a new file supplies exactly two zero-filled 4 KiB pages. */
-	if (ftruncate(fd, 2 * MSHV_HV_PAGE_SIZE))
-		goto fail;
-
-	return fd;
-
-fail:
-	saved_errno = errno;
-	close(fd);
-	errno = saved_errno;
-	return -1;
-}
-
 TEST(cow_file_creation)
 {
 	const __u8 zeros[2 * MSHV_HV_PAGE_SIZE] = {};
@@ -258,15 +134,6 @@ TEST(cow_file_creation)
 }
 
 #if defined(MSHV_CREATE_GUEST_MEMFD) && defined(MSHV_SET_GUEST_MEMFD_REGION)
-static int create_guest_memfd(int partition_fd, __u64 size, __u64 flags)
-{
-	struct mshv_create_guest_memfd args = {
-		.size = size,
-		.flags = flags,
-	};
-
-	return ioctl(partition_fd, MSHV_CREATE_GUEST_MEMFD, &args);
-}
 
 TEST_F(mshv, guest_memfd_creation_validation)
 {
@@ -488,59 +355,6 @@ TEST_F(mshv, guest_memfd_close_and_rebind)
 	SKIP(return, "Kernel headers do not provide the guest-memory-fd API");
 }
 #endif
-
-/*
- * The hypervisor rejects HVCALL_GET_GPA_PAGES_ACCESS_STATES with
- * HV_STATUS_OPERATION_DENIED - surfaced by the driver as -EIO - for every
- * access flag combination, including a pure query, until GPA page access
- * tracking is enabled for the partition. The property defaults to 0 and must
- * be set after MSHV_INITIALIZE_PARTITION. Neither code is exported to
- * userspace, so spell them out here.
- */
-#define HVCALL_SET_PARTITION_PROPERTY			0x0045
-#define HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING	0x00050005
-
-static int enable_gpap_tracking(int partition_fd)
-{
-	struct {
-		__u64 partition_id;
-		__u32 property_code;
-		__u32 pad;
-		__u64 property_value;
-	} input = {
-		.property_code = HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING,
-		.property_value = 1,
-	};
-	struct mshv_root_hvcall hvcall = {
-		.code = HVCALL_SET_PARTITION_PROPERTY,
-		.in_sz = sizeof(input),
-		.in_ptr = (uintptr_t)&input,
-	};
-
-	/* The kernel fills in the partition id for a partition fd */
-	return ioctl(partition_fd, MSHV_ROOT_HVCALL, &hvcall);
-}
-
-/*
- * Not every hypervisor build - or every partition configuration - supports
- * GPA page access tracking. An unsupported property is rejected before the
- * hypervisor ever looks at the value, so treat only the unambiguous
- * "unsupported" errnos as a reason to skip; everything else is a real bug and
- * must fail the test.
- */
-static bool gpap_tracking_unsupported(int err)
-{
-	return err == EINVAL || err == EOPNOTSUPP;
-}
-
-static void expect_cloexec(struct __test_metadata *_metadata, int fd)
-{
-	int flags;
-
-	flags = fcntl(fd, F_GETFD);
-	ASSERT_GE(flags, 0);
-	EXPECT_NE(0, flags & FD_CLOEXEC);
-}
 
 TEST_F(mshv, device_ioctls)
 {
@@ -986,170 +800,165 @@ TEST_F(mshv, guest_memory_partial_invalidation)
 }
 
 #if defined(__x86_64__)
-/*
- * The register ABI is not exported by mshv.h. These wire layouts match
- * include/hyperv/hvgdk_mini.h; the register names are defined by the TLFS:
- * https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/datatypes/hv_register_name
- */
-enum mshv_test_x64_register {
-	MSHV_TEST_REG_RAX = 0x00020000,
-	MSHV_TEST_REG_RIP = 0x00020010,
-	MSHV_TEST_REG_RFLAGS = 0x00020011,
-	MSHV_TEST_REG_CR0 = 0x00040000,
-	MSHV_TEST_REG_CR3 = 0x00040002,
-	MSHV_TEST_REG_CR4 = 0x00040003,
-	MSHV_TEST_REG_ES = 0x00060000,
-	MSHV_TEST_REG_CS = 0x00060001,
-	MSHV_TEST_REG_SS = 0x00060002,
-	MSHV_TEST_REG_DS = 0x00060003,
-	MSHV_TEST_REG_FS = 0x00060004,
-	MSHV_TEST_REG_GS = 0x00060005,
-	MSHV_TEST_REG_EFER = 0x00080001,
+
+FIXTURE(mshv_scrub) {
+	int fd;
+	struct mshv_test_vm vm;
+	struct mshv_test_vp vp[2];
+	struct mshv_test_runner runner;
 };
 
-struct mshv_test_segment {
-	__u64 base;
-	__u32 limit;
-	__u16 selector;
-	__u16 attributes;
-};
-
-struct hv_register_assoc {
-	__u32 name;
-	__u32 reserved1;
-	__u64 reserved2;
-	union {
-		__u64 reg64;
-		struct mshv_test_segment segment;
-	} value;
-} __attribute__((packed));
-
-struct mshv_test_memory_exit {
-	__u32 message_type;
-	__u8 payload_size;
-	__u8 message_flags;
-	__u16 reserved;
-	__u64 sender;
-	struct {
-		__u32 vp_index;
-		__u8 instruction_length;
-		__u8 access_type;
-		__u16 execution_state;
-		struct mshv_test_segment cs;
-		__u64 rip;
-		__u64 rflags;
-		__u32 cache_type;
-		__u8 instruction_byte_count;
-		__u8 access_info;
-		__u8 tpr_priority;
-		__u8 reserved;
-		__u64 gva;
-		__u64 gpa;
-		__u8 instruction_bytes[16];
-	} payload;
-};
-
-_Static_assert(sizeof(struct hv_register_assoc) == 32, "register ABI");
-_Static_assert(sizeof(struct mshv_test_memory_exit) == 96, "memory exit ABI");
-
-#define MSHV_TEST_GPA_INTERCEPT		0x80000001U
-#define MSHV_TEST_IO_INTERCEPT		0x80010000U
-#define MSHV_TEST_ACCESS_READ		0
-#define MSHV_TEST_ACCESS_WRITE		1
-
-static void cow_setup_vp(struct __test_metadata *_metadata, int vp_fd)
+FIXTURE_SETUP(mshv_scrub)
 {
-	struct hv_register_assoc regs[] = {
-		{ .name = MSHV_TEST_REG_CR0, .value.reg64 = 0x60000010 },
-		{ .name = MSHV_TEST_REG_CR3 },
-		{ .name = MSHV_TEST_REG_CR4 },
-		{ .name = MSHV_TEST_REG_EFER },
-		{ .name = MSHV_TEST_REG_RFLAGS, .value.reg64 = 2 },
-		{ .name = MSHV_TEST_REG_RIP },
-		{
-			.name = MSHV_TEST_REG_CS,
-			.value.segment = {
-				.base = MSHV_HV_PAGE_SIZE,
-				.limit = 0xffff,
-				.selector = MSHV_HV_PAGE_SIZE >> 4,
-				.attributes = 0x9b,
-			},
-		},
-		{ .name = MSHV_TEST_REG_ES },
-		{ .name = MSHV_TEST_REG_SS },
-		{ .name = MSHV_TEST_REG_DS },
-		{ .name = MSHV_TEST_REG_FS },
-		{ .name = MSHV_TEST_REG_GS },
-	};
-	struct mshv_vp_registers args = {
-		.count = ARRAY_SIZE(regs),
-		.regs = regs,
-	};
 	size_t i;
 
-	for (i = 7; i < ARRAY_SIZE(regs); i++) {
-		regs[i].value.segment.limit = 0xffff;
-		regs[i].value.segment.attributes = 0x93;
+	self->fd = -1;
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	for (i = 0; i < ARRAY_SIZE(self->vp); i++) {
+		self->vp[i].fd = -1;
+		self->vp[i].control = MAP_FAILED;
 	}
-
-	ASSERT_EQ(0, ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args))
-		TH_LOG("setting real-mode registers failed: %s", strerror(errno));
+	if (geteuid())
+		SKIP(return, "MSHV tests require root");
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return, "real-mode guests require 4 KiB host pages");
+	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
+	if (self->fd < 0 &&
+	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
+		SKIP(return, "%s is unavailable", MSHV_PATH);
+	ASSERT_GE(self->fd, 0);
+	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd))
+		TH_LOG("initializing scrub partition: %s", strerror(errno));
 }
 
-static void cow_run_guest(struct __test_metadata *_metadata, int vp_fd,
-			  __u64 rip, __u32 expected_type,
-			  struct mshv_run_vp *run)
+FIXTURE_TEARDOWN(mshv_scrub)
 {
-	struct hv_register_assoc reg = {
-		.name = MSHV_TEST_REG_RIP,
-		.value.reg64 = rip,
-	};
-	struct mshv_vp_registers args = {
-		.count = 1,
-		.regs = &reg,
-	};
-	__u32 message_type;
+	size_t i;
 
-	ASSERT_EQ(0, ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args));
-	memset(run, 0, sizeof(*run));
-	ASSERT_EQ(0, ioctl(vp_fd, MSHV_RUN_VP, run))
-		TH_LOG("running COW guest failed: %s", strerror(errno));
-	memcpy(&message_type, run->msg_buf, sizeof(message_type));
-	ASSERT_EQ(expected_type, message_type)
-		TH_LOG("unexpected guest exit %#x at entry RIP %#llx",
-		       message_type, (unsigned long long)rip);
+	/* ASSERT invokes teardown before clearing its optional-handler trigger. */
+	_metadata->trigger = 0;
+	if (mshv_test_loop_stop_and_join(&self->runner, 2000)) {
+		TH_LOG("cannot join RUN worker: %s", strerror(errno));
+		/* Terminate all threads without releasing live guest mappings. */
+		_exit(KSFT_FAIL);
+	}
+	for (i = 0; i < ARRAY_SIZE(self->vp); i++)
+		EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp[i]))
+			TH_LOG("VP cleanup: %s", strerror(errno));
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm))
+		TH_LOG("partition cleanup: %s", strerror(errno));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
 }
 
-static void cow_expect_guest_value(struct __test_metadata *_metadata,
-				   int vp_fd, __u32 expected)
+TEST_F_TIMEOUT(mshv_scrub, partition_scrub_empty, 20)
 {
-	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_RAX };
-	struct mshv_vp_registers args = {
-		.count = 1,
-		.regs = &reg,
-	};
-	struct mshv_run_vp run;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
+				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+	scrub_expect_vp_state(_metadata, self->vp[0].fd);
+}
 
-	cow_run_guest(_metadata, vp_fd, 0, MSHV_TEST_IO_INTERCEPT, &run);
-	ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args));
-	ASSERT_EQ(expected, (__u32)reg.value.reg64);
+TEST_F_TIMEOUT(mshv_scrub, partition_scrub_idle_vp, 20)
+{
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
+				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
+	scrub_expect_vp_state(_metadata, self->vp[0].fd);
+}
+
+TEST_F_TIMEOUT(mshv_scrub, partition_scrub_sparse_vps, 20)
+{
+	struct mshv_run_vp exit;
+	size_t i;
+
+	scrub_load_program(_metadata, &self->vm, false);
+	for (i = 0; i < ARRAY_SIZE(self->vp); i++)
+		ASSERT_EQ(0, mshv_test_vp_init(&self->vp[i], &self->vm, 1 + 2 * i,
+				MSHV_TEST_CODE_GPA,
+				MSHV_TEST_CONTROL_GPA + i * MSHV_HV_PAGE_SIZE));
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
+	for (i = 0; i < ARRAY_SIZE(self->vp); i++) {
+		scrub_expect_vp_state(_metadata, self->vp[i].fd);
+		ASSERT_EQ(0, mshv_test_vp_setup(self->vp[i].fd,
+			MSHV_TEST_CODE_GPA, self->vp[i].control_gpa));
+		ASSERT_EQ(0, mshv_test_vp_run(self->vp[i].fd, &exit));
+		mshv_test_expect_io(_metadata, &self->vp[i], &exit);
+	}
+}
+
+TEST_F_TIMEOUT(mshv_scrub, partition_scrub_repeated, 20)
+{
+	unsigned int i;
+
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
+				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+	for (i = 0; i < 8; i++) {
+		ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
+		scrub_expect_vp_state(_metadata, self->vp[0].fd);
+	}
+}
+
+TEST_F_TIMEOUT(mshv_scrub, partition_scrub_after_intercept, 20)
+{
+	struct mshv_run_vp exit;
+	unsigned int i;
+
+	scrub_load_program(_metadata, &self->vm, false);
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
+				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+	for (i = 0; i < 8; i++) {
+		/* Restore the execution context, not only CS:RIP, after scrub. */
+		ASSERT_EQ(0, mshv_test_vp_setup(self->vp[0].fd,
+				self->vm.code_gpa, self->vp[0].control_gpa));
+		ASSERT_EQ(0, mshv_test_vp_run(self->vp[0].fd, &exit));
+		mshv_test_expect_io(_metadata, &self->vp[0], &exit);
+		ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
+	}
+	ASSERT_EQ(0, mshv_test_vp_setup(self->vp[0].fd,
+			self->vm.code_gpa, self->vp[0].control_gpa));
+	ASSERT_EQ(0, mshv_test_vp_run(self->vp[0].fd, &exit));
+	mshv_test_expect_io(_metadata, &self->vp[0], &exit);
+}
+
+TEST_F_TIMEOUT(mshv_scrub, partition_scrub_busy_vp, 20)
+{
+	scrub_load_program(_metadata, &self->vm, true);
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
+				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp[0]));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	scrub_expect_busy(_metadata, &self->vm, &self->runner);
+	scrub_stop_and_resume(_metadata, &self->vm, &self->runner);
+}
+
+TEST_F_TIMEOUT(mshv_scrub, partition_scrub_busy_unwind, 20)
+{
+	struct mshv_run_vp exit;
+	size_t i;
+
+	scrub_load_program(_metadata, &self->vm, true);
+	for (i = 0; i < ARRAY_SIZE(self->vp); i++)
+		ASSERT_EQ(0, mshv_test_vp_init(&self->vp[i], &self->vm, 1 + 2 * i,
+				MSHV_TEST_CODE_GPA,
+				MSHV_TEST_CONTROL_GPA + i * MSHV_HV_PAGE_SIZE));
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp[1]));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	scrub_expect_busy(_metadata, &self->vm, &self->runner);
+	scrub_expect_vp_state(_metadata, self->vp[0].fd);
+	scrub_stop_and_resume(_metadata, &self->vm, &self->runner);
+	__atomic_store_n(&self->vp[0].control->stop, 1, __ATOMIC_RELEASE);
+	ASSERT_EQ(0, mshv_test_vp_setup(self->vp[0].fd,
+			self->vm.code_gpa, self->vp[0].control_gpa));
+	ASSERT_EQ(0, mshv_test_vp_run(self->vp[0].fd, &exit));
+	mshv_test_expect_io(_metadata, &self->vp[0], &exit);
 }
 
 TEST_F(mshv, guest_memory_file_backed_cow)
 {
-	/*
-	 * Real-mode guest, CS base 0x1000 and DS base 0:
-	 * entry 0 reads a dword at GPA 0x2000 into EAX;
-	 * entry 6 writes 0x12345678 there. Each exits via OUT 0xe9.
-	 * A denied write returns a GPA intercept, not an ioctl errno.
-	 */
-	static const __u8 code[] = {
-		0x66, 0xa1, 0x00, 0x20,		/* mov eax, [0x2000] */
-		0xe6, 0xe9,			/* out 0xe9, al */
-		0x66, 0xc7, 0x06, 0x00, 0x20,	/* mov dword [0x2000], imm32 */
-		0x78, 0x56, 0x34, 0x12,
-		0xe6, 0xe9,			/* out 0xe9, al */
-	};
+	const size_t code_size = mshv_guest_cow_end - mshv_guest_cow_start;
+	const size_t write_rip = mshv_guest_cow_write - mshv_guest_cow_start;
 	const __u8 zeros[2 * MSHV_HV_PAGE_SIZE] = {};
 	struct mshv_user_mem_region mem = {
 		.size = sizeof(zeros),
@@ -1196,7 +1005,8 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 	guest_code = mmap(NULL, code_mem.size, PROT_READ | PROT_WRITE,
 			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	ASSERT_NE(MAP_FAILED, guest_code);
-	memcpy(guest_code, code, sizeof(code));
+	ASSERT_LE(code_size, code_mem.size);
+	memcpy(guest_code, mshv_guest_cow_start, code_size);
 	code_mem.userspace_addr = (uintptr_t)guest_code;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &code_mem));
 	mem.userspace_addr = (uintptr_t)guest_mem;
@@ -1208,7 +1018,8 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 	cow_setup_vp(_metadata, vp_fd);
 
 	cow_expect_guest_value(_metadata, vp_fd, 0);
-	cow_run_guest(_metadata, vp_fd, 6, MSHV_TEST_GPA_INTERCEPT, &run);
+	/* A denied write returns a GPA intercept, not an ioctl errno. */
+	cow_run_guest(_metadata, vp_fd, write_rip, MSHV_TEST_GPA_INTERCEPT, &run);
 	memcpy(&denied, run.msg_buf, sizeof(denied));
 	ASSERT_GE(denied.payload_size, sizeof(denied.payload));
 	ASSERT_EQ(MSHV_TEST_ACCESS_WRITE, denied.payload.access_type);
@@ -1220,7 +1031,7 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 	mem.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
 	cow_expect_guest_value(_metadata, vp_fd, 0);
-	cow_run_guest(_metadata, vp_fd, 6, MSHV_TEST_IO_INTERCEPT, &run);
+	cow_run_guest(_metadata, vp_fd, write_rip, MSHV_TEST_IO_INTERCEPT, &run);
 	cow_expect_guest_value(_metadata, vp_fd, MSHV_TEST_COW_VALUE);
 	memcpy(&value, guest_mem, sizeof(value));
 	ASSERT_EQ(MSHV_TEST_COW_VALUE, value);

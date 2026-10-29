@@ -1,0 +1,65 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* How to use this file?
+	You can add any code that you want a VP to execute in this file.
+	1. Add a new symbol like mshv_guest_my_code.
+	2. add your instructions.
+	3. Finish the code with an infinite loop as a defensice guard.
+	4. Use the outb %al, $MSHV_TEST_IO_PORT instructions to force an exit of the VP as
+		this is registered as an intercept.
+	5. Reference the symbol in the tests.
+*/
+#include "guest.h"
+
+#if defined(__x86_64__)
+	.section .rodata
+	.code16
+
+	/* GAS comparisons return -1 for true, making an oversized .org go backwards. */
+	.macro check_guest_size start, end
+	.org . + ((\end - \start) > 4096)
+	.endm
+
+	.global mshv_guest_io_start, mshv_guest_io_end
+mshv_guest_io_start:
+	incl MSHV_TEST_LOOP_EXITS
+	movb $MSHV_TEST_IO_VALUE, %al
+	outb %al, $MSHV_TEST_IO_PORT
+1:
+	jmp 1b
+mshv_guest_io_end:
+	check_guest_size mshv_guest_io_start, mshv_guest_io_end
+
+	.global mshv_guest_loop_start, mshv_guest_loop_end
+mshv_guest_loop_start:
+	movl $1, MSHV_TEST_LOOP_STARTED
+1:
+	cmpl $0, MSHV_TEST_LOOP_STOP
+	jne 2f
+	pause
+	jmp 1b
+2:
+	incl MSHV_TEST_LOOP_EXITS
+	movb $MSHV_TEST_IO_VALUE, %al
+	outb %al, $MSHV_TEST_IO_PORT
+3:
+	jmp 3b
+mshv_guest_loop_end:
+	check_guest_size mshv_guest_loop_start, mshv_guest_loop_end
+
+	/* Real-mode COW guest: CS base 0x1000, DS base 0. */
+	.global mshv_guest_cow_start, mshv_guest_cow_write, mshv_guest_cow_end
+mshv_guest_cow_start:
+	movl MSHV_TEST_COW_GPA, %eax
+	outb %al, $MSHV_TEST_IO_PORT
+1:
+	jmp 1b
+mshv_guest_cow_write:
+	movl $MSHV_TEST_COW_VALUE, MSHV_TEST_COW_GPA
+	outb %al, $MSHV_TEST_IO_PORT
+2:
+	jmp 2b
+mshv_guest_cow_end:
+	check_guest_size mshv_guest_cow_start, mshv_guest_cow_end
+#endif
+
+	.section .note.GNU-stack,"",%progbits
