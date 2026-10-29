@@ -351,7 +351,7 @@ static int mshv_vp_suspend_for_eintr(struct mshv_vp *vp)
 	struct hv_register_assoc reg_assoc[2] = {0};
 	int rc = 0, count = 0;
 
-	if (!vp->run.flags.explicit_suspend) {
+	if (!vp->run.explicit_suspend) {
 		reg_assoc[count].name = HV_REGISTER_EXPLICIT_SUSPEND;
 		reg_assoc[count].value.explicit_suspend.suspended = 1;
 		count++;
@@ -370,7 +370,7 @@ static int mshv_vp_suspend_for_eintr(struct mshv_vp *vp)
 					   count, reg_assoc);
 		if (rc == 0) {
 			vp->run.flags.intercept_suspend = 0;
-			vp->run.flags.explicit_suspend = 1;
+			vp->run.explicit_suspend = true;
 		}
 	}
 
@@ -390,7 +390,7 @@ static int mshv_vp_set_explicit_suspend(struct mshv_vp *vp)
 	if (ret)
 		vp_err(vp, "Failed to explicitly suspend vCPU\n");
 	else
-		vp->run.flags.explicit_suspend = 1;
+		vp->run.explicit_suspend = true;
 
 	return ret;
 }
@@ -412,7 +412,7 @@ static int mshv_vp_clear_explicit_suspend(struct mshv_vp *vp)
 	if (ret)
 		vp_err(vp, "Failed to unsuspend\n");
 	else
-		vp->run.flags.explicit_suspend = 0;
+		vp->run.explicit_suspend = false;
 
 	return ret;
 }
@@ -461,7 +461,7 @@ static int mshv_vp_clr_suspend_regs(struct mshv_vp *vp)
 		count++;
 	}
 
-	if (vp->run.flags.explicit_suspend) {
+	if (vp->run.explicit_suspend) {
 		reg_assoc[count].name = HV_REGISTER_EXPLICIT_SUSPEND;
 		reg_assoc[count].value.explicit_suspend.suspended = 0;
 		count++;
@@ -473,7 +473,7 @@ static int mshv_vp_clr_suspend_regs(struct mshv_vp *vp)
 					   count, reg_assoc);
 		if (rc == 0) {
 			vp->run.flags.intercept_suspend = 0;
-			vp->run.flags.explicit_suspend = 0;
+			vp->run.explicit_suspend = false;
 		}
 	}
 
@@ -500,7 +500,7 @@ static long mshv_run_vp_with_hyp_scheduler(struct mshv_vp *vp)
 	 * this will return immediately.
 	 */
 	ret = wait_event_interruptible(vp->run.vp_suspend_queue,
-				       vp->run.kicked_by_hv == 1);
+				       vp->run.kicked_by_hv);
 
 	/* A signal could be concurrent with kicked_by_hv, so don't clear
 	 * that yet.
@@ -512,7 +512,7 @@ static long mshv_run_vp_with_hyp_scheduler(struct mshv_vp *vp)
 			return ret;		/* Hard error */
 
 		/* Note that we got interrupted by user */
-		vp->run.flags.vp_eintr_pending = 1;
+		vp->run.vp_eintr_pending = true;
 
 		/* It is possible the hyp was also in the process of sending a
 		 * message at the same time, so handle that race.
@@ -524,11 +524,11 @@ static long mshv_run_vp_with_hyp_scheduler(struct mshv_vp *vp)
 		/* If there is a message in flight, wait for it to arrive */
 		if (vp->run.flags.intercept_suspend)
 			wait_event(vp->run.vp_suspend_queue,
-				   vp->run.kicked_by_hv == 1);
+				   vp->run.kicked_by_hv);
 	} else
 		vp->run.flags.intercept_suspend = 1;
 
-	vp->run.kicked_by_hv = 0;
+	vp->run.kicked_by_hv = false;
 
 	return 0;
 }
@@ -621,11 +621,11 @@ static void mshv_vp_root_sched_wait(struct mshv_vp *vp)
 	int ret;
 
 	ret = wait_event_interruptible(vp->run.vp_suspend_queue,
-				       (vp->run.kicked_by_hv == 1 &&
+				       (vp->run.kicked_by_hv &&
 					!mshv_vp_dispatch_thread_blocked(vp)) ||
 				       mshv_vp_interrupt_pending(vp));
 	if (ret) {
-		vp->run.flags.vp_eintr_pending = 1;
+		vp->run.vp_eintr_pending = true;
 		return;
 	}
 
@@ -640,7 +640,7 @@ static void mshv_vp_root_sched_wait(struct mshv_vp *vp)
 	 * flag.
 	 */
 	vp->run.flags.root_sched_blocked = 0;
-	vp->run.kicked_by_hv = 0;
+	vp->run.kicked_by_hv = false;
 }
 
 /*
@@ -667,7 +667,7 @@ static long mshv_run_vp_with_root_scheduler(struct mshv_vp *vp)
 		ret = xfer_to_guest_mode_handle_work();
 		if (ret) {
 			if (ret == -EINTR) {
-				vp->run.flags.vp_eintr_pending = 1;
+				vp->run.vp_eintr_pending = true;
 				ret = 0;
 			}
 			break;
@@ -678,7 +678,7 @@ static long mshv_run_vp_with_root_scheduler(struct mshv_vp *vp)
 			 * some other event happens. Will set vp_eintr_pending.
 			 */
 			mshv_vp_root_sched_wait(vp);
-			if (vp->run.flags.vp_eintr_pending)
+			if (vp->run.vp_eintr_pending)
 				break;		/* ret == 0 */
 		}
 
@@ -978,7 +978,7 @@ static long mshv_vp_ioctl_run_vp(struct mshv_vp *vp, void __user *ret_msg)
 	trace_mshv_run_vp_entry(vp->vp_partition->pt_id, vp->vp_index);
 
 	while (1) {
-		if (vp->run.flags.vp_eintr_pending)
+		if (vp->run.vp_eintr_pending)
 			goto out_eintr;
 
 		if (hv_scheduler_type == HV_SCHEDULER_TYPE_ROOT)
@@ -1012,8 +1012,8 @@ static long mshv_vp_ioctl_run_vp(struct mshv_vp *vp, void __user *ret_msg)
 		 * wait_event window.
 		 */
 		if (signal_pending(current))
-			vp->run.flags.vp_eintr_pending = 1;
-	} else if (vp->run.flags.vp_eintr_pending) {
+			vp->run.vp_eintr_pending = true;
+	} else if (vp->run.vp_eintr_pending) {
 		goto out_eintr;
 
 	} else {
@@ -1030,7 +1030,7 @@ out_eintr:
 	if (rc)
 		return rc;	/* Hard error */
 
-	vp->run.flags.vp_eintr_pending = 0;
+	vp->run.vp_eintr_pending = false;
 	return -EINTR;
 }
 
@@ -1754,7 +1754,7 @@ mshv_partition_ioctl_create_vp(struct mshv_partition *partition,
 	smp_store_release(&partition->pt_vp_array[args.vp_index], vp);
 
 	/* All vps are created in explicit_suspend state by hypervisor */
-	vp->run.flags.explicit_suspend = 1;
+	vp->run.explicit_suspend = true;
 
 	/*
 	 * fd_install() is the userspace-visibility commit point.  Must be the
@@ -2854,7 +2854,7 @@ static int mshv_partition_ioctl_scrub(struct mshv_partition *partition)
 
 		if (vp) {
 			vp->run.flags.intercept_suspend = 0;
-			vp->run.flags.explicit_suspend = 1;
+			vp->run.explicit_suspend = true;
 		}
 	}
 
@@ -3015,9 +3015,9 @@ drain_vp_signals(struct mshv_vp *vp)
 		WARN_ON(hv_signal_count - vp_signal_count != 1);
 
 		if (wait_event_interruptible(vp->run.vp_suspend_queue,
-					     vp->run.kicked_by_hv == 1))
+					     vp->run.kicked_by_hv))
 			break;
-		vp->run.kicked_by_hv = 0;
+		vp->run.kicked_by_hv = false;
 		vp_signal_count = atomic64_read(&vp->run.vp_signaled_count);
 	}
 

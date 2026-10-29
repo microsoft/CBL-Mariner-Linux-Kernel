@@ -39,16 +39,16 @@ struct mshv_vp {
 	void *vp_ghcb_page;
 	struct hv_stats_page *vp_stats_pages[2];
 	struct {
-		atomic64_t vp_signaled_count;         /* root scheduler only */
+		atomic64_t vp_signaled_count;	      /* root scheduler only */
 		struct {
-			u64 explicit_suspend: 1;
 			u64 intercept_suspend: 1;
 			u64 root_sched_blocked: 1;    /* root scheduler only */
 			u64 root_sched_dispatched: 1; /* root scheduler only */
-			u64 vp_eintr_pending: 1;
-			u64 reserved: 59;
+			u64 reserved: 61;
 		} flags;
-		unsigned int kicked_by_hv;
+		bool kicked_by_hv;
+		bool explicit_suspend;
+		bool vp_eintr_pending;
 		wait_queue_head_t vp_suspend_queue;
 	} run;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
