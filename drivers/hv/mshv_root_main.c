@@ -2112,7 +2112,7 @@ mshv_partition_ioctl_get_gpap_access_bitmap(struct mshv_partition *partition,
 			hv_flags.clear_accessed = 1;
 			/* not accessed implies not dirty */
 			hv_flags.clear_dirty = 1;
-		} else { /* MSHV_GPAP_ACCESS_OP_SET */
+		} else if (args.access_op == MSHV_GPAP_ACCESS_OP_SET) {
 			hv_flags.set_accessed = 1;
 		}
 		break;
@@ -2120,7 +2120,7 @@ mshv_partition_ioctl_get_gpap_access_bitmap(struct mshv_partition *partition,
 		hv_type_mask = 2;
 		if (args.access_op == MSHV_GPAP_ACCESS_OP_CLEAR) {
 			hv_flags.clear_dirty = 1;
-		} else { /* MSHV_GPAP_ACCESS_OP_SET */
+		} else if (args.access_op == MSHV_GPAP_ACCESS_OP_SET) {
 			hv_flags.set_dirty = 1;
 			/* dirty implies accessed */
 			hv_flags.set_accessed = 1;
