@@ -3035,13 +3035,16 @@ get_vp_signaled_count(struct mshv_vp *vp, u64 *count)
 	return ret;
 }
 
-static void
+static int
 drain_vp_signals(struct mshv_vp *vp)
 {
 	u64 hv_signal_count;
 	u64 vp_signal_count;
+	int ret;
 
-	get_vp_signaled_count(vp, &hv_signal_count);
+	ret = get_vp_signaled_count(vp, &hv_signal_count);
+	if (ret)
+		return ret;
 
 	vp_signal_count = atomic64_read(&vp->run.vp_signaled_count);
 
@@ -3052,20 +3055,23 @@ drain_vp_signals(struct mshv_vp *vp)
 	while (hv_signal_count != vp_signal_count) {
 		WARN_ON(hv_signal_count - vp_signal_count != 1);
 
-		if (wait_event_interruptible(vp->run.vp_suspend_queue,
-					     vp->run.kicked_by_hv))
-			break;
+		ret = wait_event_interruptible(vp->run.vp_suspend_queue,
+					       vp->run.kicked_by_hv);
+		if (ret)
+			return ret;
 		vp->run.kicked_by_hv = false;
 		vp_signal_count = atomic64_read(&vp->run.vp_signaled_count);
 	}
 
 	trace_mshv_drain_vp_signals(vp->vp_partition->pt_id, vp->vp_index);
+
+	return 0;
 }
 
-static void drain_all_vps(const struct mshv_partition *partition)
+static int drain_all_vps(const struct mshv_partition *partition)
 {
-	int i;
 	struct mshv_vp *vp;
+	int i, err, ret = 0;
 
 	/*
 	 * VPs are reachable from ISR. It is safe to not take the partition
@@ -3081,9 +3087,14 @@ static void drain_all_vps(const struct mshv_partition *partition)
 		 * the hypervisor guarantees it won't generate any signals for
 		 * the VP and the hypervisor's VP signal count won't change.
 		 */
-		disable_vp_dispatch(vp);
-		drain_vp_signals(vp);
+		err = disable_vp_dispatch(vp);
+		if (!err)
+			err = drain_vp_signals(vp);
+		if (err && !ret)
+			ret = err;
 	}
+
+	return ret;
 }
 
 static void
@@ -3161,16 +3172,16 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 /*
  * Tear down a partition and remove it from the list.
  * Partition's refcount must be 0
+ *
+ * Retained regions can keep MMU notifiers registered. On terminal failure,
+ * pin this module before the last releasing file drops its owner reference.
  */
 static void destroy_partition(struct mshv_partition *partition)
 {
 	struct mshv_vp *vp;
 	struct mshv_mem_region *region;
 	struct hlist_node *n;
-	int i;
-#ifdef HV_SUPPORTS_SEV_SNP_GUESTS
-	int ret;
-#endif
+	int i, ret;
 
 	if (refcount_read(&partition->pt_ref_count)) {
 		pt_err(partition,
@@ -3199,13 +3210,20 @@ static void destroy_partition(struct mshv_partition *partition)
 #endif
 
 		/*
-		 * We only need to drain signals for root scheduler. This should be
-		 * done before removing the partition from the partition list.
+		 * Drain root-scheduler signals while VPs are still reachable
+		 * from the partition list. Retain their backing on failure.
 		 */
-		if (hv_scheduler_type == HV_SCHEDULER_TYPE_ROOT)
-			drain_all_vps(partition);
+		if (hv_scheduler_type == HV_SCHEDULER_TYPE_ROOT) {
+			ret = drain_all_vps(partition);
+			if (WARN(ret,
+				 "mshv: p%llu: Failed to drain VPs, retaining partition: %d\n",
+				 partition->pt_id, ret)) {
+				__module_get(THIS_MODULE);
+				return;
+			}
+		}
 
-		/* Remove vps */
+		/* Keep ISR-visible VPs until successful finalization. */
 		for (i = 0; i < MSHV_MAX_VPS; ++i) {
 			vp = partition->pt_vp_array[i];
 			if (!vp)
@@ -3216,44 +3234,59 @@ static void destroy_partition(struct mshv_partition *partition)
 					    vp->vp_stats_pages);
 
 			if (vp->vp_register_page) {
-				(void)hv_unmap_vp_state_page(partition->pt_id,
-							     vp->vp_index,
-							     HV_VP_STATE_PAGE_REGISTERS,
-							     virt_to_page(vp->vp_register_page),
-							     input_vtl_zero);
-				vp->vp_register_page = NULL;
+				ret = hv_unmap_vp_state_page(
+					partition->pt_id, vp->vp_index,
+					HV_VP_STATE_PAGE_REGISTERS,
+					virt_to_page(vp->vp_register_page),
+					input_vtl_zero);
+				if (!ret)
+					vp->vp_register_page = NULL;
 			}
 
-			(void)hv_unmap_vp_state_page(partition->pt_id,
-						     vp->vp_index,
-						     HV_VP_STATE_PAGE_INTERCEPT_MESSAGE,
-						     virt_to_page(vp->vp_intercept_msg_page),
-						     input_vtl_zero);
-			vp->vp_intercept_msg_page = NULL;
+			ret = hv_unmap_vp_state_page(
+				partition->pt_id, vp->vp_index,
+				HV_VP_STATE_PAGE_INTERCEPT_MESSAGE,
+				virt_to_page(vp->vp_intercept_msg_page),
+				input_vtl_zero);
+			if (!ret)
+				vp->vp_intercept_msg_page = NULL;
 
 			if (vp->vp_ghcb_page) {
-				(void)hv_unmap_vp_state_page(partition->pt_id,
-							     vp->vp_index,
-							     HV_VP_STATE_PAGE_GHCB,
-							     virt_to_page(vp->vp_ghcb_page),
-							     input_vtl_normal);
-				vp->vp_ghcb_page = NULL;
+				ret = hv_unmap_vp_state_page(
+					partition->pt_id, vp->vp_index,
+					HV_VP_STATE_PAGE_GHCB,
+					virt_to_page(vp->vp_ghcb_page),
+					input_vtl_normal);
+				if (!ret)
+					vp->vp_ghcb_page = NULL;
 			}
-
-			kfree(vp);
-
-			partition->pt_vp_array[i] = NULL;
 		}
 
 		mshv_debugfs_partition_remove(partition);
 
-		/* Deallocates and unmaps everything including vcpus, GPA mappings etc */
-		hv_call_finalize_partition(partition->pt_id);
+		/*
+		 * Only successful finalization proves that guest mappings and
+		 * VPs are gone. On failure, retain the partition, its regions
+		 * and ISR-visible VPs; host access alone does not revoke GPAs.
+		 */
+		ret = hv_call_finalize_partition(partition->pt_id);
+		if (WARN(ret,
+			 "mshv: p%llu: Failed to finalize partition, retaining resources: %d\n",
+			 partition->pt_id, ret)) {
+			__module_get(THIS_MODULE);
+			return;
+		}
 
 		partition->pt_initialized = false;
 	}
 
 	remove_partition(partition);
+	synchronize_rcu();
+
+	for (i = 0; i < MSHV_MAX_VPS; ++i) {
+		kfree(partition->pt_vp_array[i]);
+		partition->pt_vp_array[i] = NULL;
+	}
 
 	hlist_for_each_entry_safe(region, n, &partition->pt_mem_regions,
 				  hnode) {

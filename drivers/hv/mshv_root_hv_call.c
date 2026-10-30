@@ -795,7 +795,7 @@ int hv_unmap_vp_state_page(u64 partition_id, u32 vp_index, u32 type,
 {
 	int ret = hv_call_unmap_vp_state_page(partition_id, vp_index, type, input_vtl);
 
-	if (mshv_use_overlay_gpfn() && state_page)
+	if (!ret && mshv_use_overlay_gpfn() && state_page)
 		__free_page(state_page);
 
 	return ret;
@@ -1184,7 +1184,7 @@ int hv_unmap_stats_page(enum hv_stats_object_type type,
 
 	ret = hv_call_unmap_stats_page(type, identity);
 
-	if (mshv_use_overlay_gpfn() && page_addr)
+	if (!ret && mshv_use_overlay_gpfn() && page_addr)
 		__free_page(virt_to_page(page_addr));
 
 	return ret;
