@@ -3168,10 +3168,9 @@ static int mshv_snp_stop_vps(struct mshv_partition *partition)
  * MSHV_SET_PARTITION_PROPERTY, and the hypervisor does not let the root
  * read them back. Try each cleanup step instead of tracking that state.
  *
- * Attempt to clear isolation control before unmapping guest memory,
- * then stop VPs and request INSECURE_DIRTY. The hypervisor rejects that
- * transition while pages remain assigned. Each step is best-effort;
- * return the first error, and leave the release decision to finalization.
+ * Unmap guest memory and stop VPs before clearing isolation control and
+ * requesting INSECURE_DIRTY. Each step is best-effort; return the first
+ * error and leave the release decision to finalization.
  */
 static int destroy_snp_partition_state(struct mshv_partition *partition)
 {
@@ -3181,21 +3180,6 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 	u64 status;
 	int ret = 0;
 	int err;
-
-	/*
-	 * Clear the isolation control (the runnable bit). This fails if the
-	 * partition never became runnable, which is expected. If it fails for
-	 * a runnable partition, the hypervisor refuses INSECURE_DIRTY below
-	 * with HV_STATUS_OPERATION_DENIED, and that failure is logged.
-	 */
-	err = mshv_snp_set_isolation_property(
-		partition, HV_PARTITION_PROPERTY_ISOLATION_CONTROL,
-		isolation_control.as_uint64, &status);
-	if (err)
-		ret = err;
-	else if (!hv_result_success(status))
-		pt_dbg(partition, "Isolation control not cleared: %s\n",
-		       hv_result_to_string(status));
 
 	hlist_for_each_entry_safe(region, n, &partition->pt_mem_regions,
 				  hnode) {
@@ -3212,6 +3196,21 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 	err = mshv_snp_stop_vps(partition);
 	if (err && !ret)
 		ret = err;
+
+	/*
+	 * Clear the isolation control (the runnable bit). This fails if the
+	 * partition never became runnable, which is expected. If it fails for
+	 * a runnable partition, the hypervisor refuses INSECURE_DIRTY below
+	 * with HV_STATUS_OPERATION_DENIED, and that failure is logged.
+	 */
+	err = mshv_snp_set_isolation_property(
+		partition, HV_PARTITION_PROPERTY_ISOLATION_CONTROL,
+		isolation_control.as_uint64, &status);
+	if (err && !ret)
+		ret = err;
+	if (!err && !hv_result_success(status))
+		pt_dbg(partition, "Isolation control not cleared: %s\n",
+		       hv_result_to_string(status));
 
 	/*
 	 * The hypervisor allows INSECURE_DIRTY only from a secure state. A
