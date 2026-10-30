@@ -95,6 +95,58 @@ int mshv_test_vp_setup(int vp_fd, __u64 entry_gpa, __u64 data_gpa)
 	return ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args);
 }
 
+/*
+ * Set up a virtual processor with 32-bit paging enabled.
+ * The page_directory_gpa must be page-aligned and within the first 4GB of guest physical memory.
+ */
+int mshv_test_vp_setup_paging32(int vp_fd, __u64 page_directory_gpa)
+{
+	struct hv_register_assoc regs[] = {
+		/* Paging, supervisor write protection, and protected mode. */
+		{ .name = MSHV_TEST_REG_CR0, .value.reg64 = 0x80010011 },
+		{ .name = MSHV_TEST_REG_CR3, .value.reg64 = page_directory_gpa },
+		{ .name = MSHV_TEST_REG_CR4 },
+		{ .name = MSHV_TEST_REG_EFER },
+		{ .name = MSHV_TEST_REG_RFLAGS, .value.reg64 = 2 },
+		{ .name = MSHV_TEST_REG_RIP },
+		{
+			.name = MSHV_TEST_REG_CS,
+			.value.segment = {
+				.limit = UINT32_MAX,
+				.selector = 8,
+				.attributes = 0xc09b,
+			},
+		},
+		{ .name = MSHV_TEST_REG_ES },
+		{ .name = MSHV_TEST_REG_SS },
+		{ .name = MSHV_TEST_REG_DS },
+		{ .name = MSHV_TEST_REG_FS },
+		{ .name = MSHV_TEST_REG_GS },
+		{ .name = MSHV_TEST_REG_INTERNAL_ACTIVITY_STATE },
+	};
+	struct mshv_vp_registers args = {
+		.count = ARRAY_SIZE(regs),
+		.regs = regs,
+	};
+	size_t i;
+
+	if (page_directory_gpa > UINT32_MAX ||
+	    page_directory_gpa % MSHV_HV_PAGE_SIZE) {
+		errno = EINVAL;
+		return -1;
+	}
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		if (regs[i].name < MSHV_TEST_REG_ES ||
+		    regs[i].name > MSHV_TEST_REG_GS ||
+		    regs[i].name == MSHV_TEST_REG_CS)
+			continue;
+		regs[i].value.segment.limit = UINT32_MAX;
+		regs[i].value.segment.selector = 16;
+		regs[i].value.segment.attributes = 0xc093;
+	}
+	return ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args);
+}
+
 int mshv_test_vp_destroy(struct mshv_test_vp *vp)
 {
 	struct mshv_user_mem_region mem = {

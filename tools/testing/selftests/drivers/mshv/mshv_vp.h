@@ -5,6 +5,30 @@
 #include "mshv_helpers.h"
 
 #if defined(__x86_64__)
+/* mshv.h only forward-declares this enum; mirror include/hyperv/hvhdk.h. */
+enum hv_translate_gva_result_code {
+	HV_TRANSLATE_GVA_SUCCESS = 0,
+	HV_TRANSLATE_GVA_PAGE_NOT_PRESENT = 1,
+	HV_TRANSLATE_GVA_PRIVILEGE_VIOLATION = 2,
+	HV_TRANSLATE_GVA_INVALID_PAGE_TABLE_FLAGS = 3,
+	HV_TRANSLATE_GVA_GPA_UNMAPPED = 4,
+	HV_TRANSLATE_GVA_GPA_NO_READ_ACCESS = 5,
+	HV_TRANSLATE_GVA_GPA_NO_WRITE_ACCESS = 6,
+	HV_TRANSLATE_GVA_GPA_ILLEGAL_OVERLAY_ACCESS = 7,
+	HV_TRANSLATE_GVA_INTERCEPT = 8,
+	HV_TRANSLATE_GVA_GPA_UNACCEPTED = 9,
+};
+
+/* TLFS HV_TRANSLATE_GVA_CONTROL_FLAGS. */
+#define MSHV_TEST_TRANSLATE_READ		0x0001
+#define MSHV_TEST_TRANSLATE_WRITE		0x0002
+#define MSHV_TEST_TRANSLATE_EXECUTE	0x0004
+#define MSHV_TEST_TRANSLATE_SUPERVISOR	0x0040
+#define MSHV_TEST_TRANSLATE_USER		0x0080
+
+_Static_assert(sizeof(enum hv_translate_gva_result_code) == 4,
+	       "translation result ABI");
+
 /*
  * The register ABI is not exported by mshv.h. These wire layouts match
  * include/hyperv/hvgdk_mini.h; the register names are defined by the TLFS:
@@ -97,6 +121,7 @@ struct mshv_test_runner {
 
 int mshv_test_vp_set_entry(int vp_fd, __u64 entry_gpa);
 int mshv_test_vp_setup(int vp_fd, __u64 entry_gpa, __u64 data_gpa);
+int mshv_test_vp_setup_paging32(int vp_fd, __u64 page_directory_gpa);
 int mshv_test_vp_init(struct mshv_test_vp *vp, struct mshv_test_vm *vm,
 		      __u32 index, __u64 entry_gpa, __u64 control_gpa);
 int mshv_test_vp_destroy(struct mshv_test_vp *vp);

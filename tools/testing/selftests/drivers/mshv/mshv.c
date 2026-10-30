@@ -796,6 +796,313 @@ TEST_F(mshv, guest_memory_partial_invalidation)
 
 #if defined(__x86_64__)
 
+#define MSHV_TEST_TRANSLATE_GPA	0x10000ULL
+#define MSHV_TEST_TRANSLATE_GVA	0x400000ULL
+#define MSHV_TEST_PTE_PRESENT	0x01
+#define MSHV_TEST_PTE_WRITE	0x02
+#define MSHV_TEST_PTE_USER	0x04
+
+FIXTURE(mshv_translate) {
+	int fd;
+	int partition_fd;
+	int vp_fd;
+	struct mshv_test_memory memory;
+	__u8 *scratch;
+};
+
+FIXTURE_SETUP(mshv_translate)
+{
+	struct mshv_create_vp create = { .vp_index = 0 };
+	__u32 *pd, *pt;
+	const __u32 rw_user = MSHV_TEST_PTE_PRESENT | MSHV_TEST_PTE_WRITE |
+			     MSHV_TEST_PTE_USER;
+
+	self->fd = -1;
+	self->partition_fd = -1;
+	self->vp_fd = -1;
+	self->memory.addr = MAP_FAILED;
+	self->scratch = MAP_FAILED;
+	if (geteuid())
+		SKIP(return, "MSHV tests require root");
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return, "translation tests require 4 KiB host pages");
+	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
+	if (self->fd < 0 &&
+	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
+		SKIP(return, "%s is unavailable", MSHV_PATH);
+	ASSERT_GE(self->fd, 0);
+	/* Match the LAPIC-enabled partitions used by the shared VP setup. */
+	self->partition_fd = create_initialized_partition(self->fd,
+						1ULL << MSHV_PT_BIT_LAPIC);
+	ASSERT_GE(self->partition_fd, 0);
+	self->memory.region = (struct mshv_user_mem_region) {
+		.size = 8 * MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_TRANSLATE_GPA / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	ASSERT_EQ(0, mshv_test_memory_map(self->partition_fd, &self->memory, true));
+	pd = self->memory.addr;
+	pt = (__u32 *)((__u8 *)self->memory.addr + MSHV_HV_PAGE_SIZE);
+	pd[MSHV_TEST_TRANSLATE_GVA >> 22] =
+		(MSHV_TEST_TRANSLATE_GPA + MSHV_HV_PAGE_SIZE) | rw_user;
+	/* Adjacent GVAs deliberately map to nonadjacent physical pages. */
+	pt[0] = (MSHV_TEST_TRANSLATE_GPA + 2 * MSHV_HV_PAGE_SIZE) | rw_user;
+	pt[1] = (MSHV_TEST_TRANSLATE_GPA + 4 * MSHV_HV_PAGE_SIZE) | rw_user;
+	pt[2] = (MSHV_TEST_TRANSLATE_GPA + 5 * MSHV_HV_PAGE_SIZE) |
+		MSHV_TEST_PTE_PRESENT | MSHV_TEST_PTE_USER;
+	pt[3] = (MSHV_TEST_TRANSLATE_GPA + 6 * MSHV_HV_PAGE_SIZE) |
+		MSHV_TEST_PTE_PRESENT | MSHV_TEST_PTE_WRITE;
+	self->vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create);
+	ASSERT_GE(self->vp_fd, 0);
+	ASSERT_EQ(0, mshv_test_vp_setup(self->vp_fd, 0, 0))
+		TH_LOG("initializing translation VP: %s", strerror(errno));
+	self->scratch = mmap(NULL, 3 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, self->scratch);
+	ASSERT_EQ(0, mprotect(self->scratch + MSHV_HV_PAGE_SIZE,
+			      MSHV_HV_PAGE_SIZE, PROT_NONE));
+	ASSERT_EQ(0, mprotect(self->scratch + 2 * MSHV_HV_PAGE_SIZE,
+			      MSHV_HV_PAGE_SIZE, PROT_READ));
+}
+
+FIXTURE_TEARDOWN(mshv_translate)
+{
+	_metadata->trigger = 0;
+	if (self->vp_fd >= 0)
+		EXPECT_EQ(0, close(self->vp_fd));
+	if (self->memory.registered) {
+		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->memory.region));
+	}
+	if (self->partition_fd >= 0)
+		EXPECT_EQ(0, close(self->partition_fd));
+	if (self->memory.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
+	if (self->scratch != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->scratch, 3 * MSHV_HV_PAGE_SIZE));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * With an idle x86 VP, paging disabled, and registered RAM, read, write,
+ * and execute translations must be identity mappings, preserving offsets
+ * across page boundaries without overwriting the request or output guards.
+ */
+TEST_F_TIMEOUT(mshv_translate, translate_gva_no_paging, 20)
+{
+	const __u64 offsets[] = {
+		0, 1, MSHV_HV_PAGE_SIZE - 1, MSHV_HV_PAGE_SIZE,
+		2 * MSHV_HV_PAGE_SIZE + 123, 8 * MSHV_HV_PAGE_SIZE - 1,
+	};
+	const __u64 accesses[] = {
+		MSHV_TEST_TRANSLATE_READ, MSHV_TEST_TRANSLATE_WRITE,
+		MSHV_TEST_TRANSLATE_EXECUTE,
+	};
+	size_t i, j;
+
+	for (i = 0; i < ARRAY_SIZE(accesses); i++)
+		for (j = 0; j < ARRAY_SIZE(offsets); j++)
+			translate_expect(_metadata, self->vp_fd,
+					  MSHV_TEST_TRANSLATE_GPA + offsets[j],
+					  accesses[i] | MSHV_TEST_TRANSLATE_SUPERVISOR,
+					  HV_TRANSLATE_GVA_SUCCESS,
+					  MSHV_TEST_TRANSLATE_GPA + offsets[j]);
+}
+
+/*
+ * With a valid idle VP, NULL, inaccessible, and partially readable requests
+ * must fail with EFAULT before copying outputs. A subsequent valid
+ * translation must still succeed.
+ */
+TEST_F_TIMEOUT(mshv_translate, translate_gva_input_faults, 20)
+{
+	enum hv_translate_gva_result_code result = HV_TRANSLATE_GVA_INTERCEPT;
+	__u64 gpa = UINT64_MAX;
+	struct mshv_translate_gva args = {
+		.gva = MSHV_TEST_TRANSLATE_GPA,
+		.flags = MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_SUPERVISOR,
+		.result = &result,
+		.gpa = &gpa,
+	};
+	const size_t readable = sizeof(args) - sizeof(args.gpa) / 2;
+	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - readable;
+	void *requests[] = { NULL, self->scratch + MSHV_HV_PAGE_SIZE, partial };
+	size_t i;
+
+	memcpy(partial, &args, readable);
+	for (i = 0; i < ARRAY_SIZE(requests); i++) {
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_TRANSLATE_GVA,
+				   requests[i], EFAULT);
+		EXPECT_EQ(HV_TRANSLATE_GVA_INTERCEPT, (int)result);
+		EXPECT_EQ(UINT64_MAX, gpa);
+		translate_expect(_metadata, self->vp_fd, args.gva, args.flags,
+				  HV_TRANSLATE_GVA_SUCCESS, args.gva);
+	}
+}
+
+/*
+ * Given a successful identity translation, invalid result and GPA buffers
+ * must independently return EFAULT. Result-copy failure leaves GPA untouched;
+ * GPA-copy failure leaves a completed result. Partial copies are not atomic.
+ */
+TEST_F_TIMEOUT(mshv_translate, translate_gva_output_faults, 20)
+{
+	enum hv_translate_gva_result_code result;
+	__u64 gpa;
+	struct mshv_translate_gva args = {
+		.gva = MSHV_TEST_TRANSLATE_GPA + 123,
+		.flags = MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_SUPERVISOR,
+	};
+	void *bad[] = {
+		NULL, self->scratch + MSHV_HV_PAGE_SIZE,
+		self->scratch + 2 * MSHV_HV_PAGE_SIZE,
+	};
+	size_t i;
+
+	for (i = 0; i <= ARRAY_SIZE(bad); i++) {
+		gpa = UINT64_MAX;
+		args.result = i < ARRAY_SIZE(bad) ? bad[i] :
+			(void *)(self->scratch + MSHV_HV_PAGE_SIZE - sizeof(result) / 2);
+		args.gpa = &gpa;
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_TRANSLATE_GVA,
+				   &args, EFAULT);
+		EXPECT_EQ(UINT64_MAX, gpa);
+
+		result = HV_TRANSLATE_GVA_INTERCEPT;
+		args.result = &result;
+		args.gpa = i < ARRAY_SIZE(bad) ? bad[i] :
+			(void *)(self->scratch + MSHV_HV_PAGE_SIZE - sizeof(gpa) / 2);
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_TRANSLATE_GVA,
+				   &args, EFAULT);
+		EXPECT_EQ(HV_TRANSLATE_GVA_SUCCESS, (int)result);
+		translate_expect(_metadata, self->vp_fd, args.gva, args.flags,
+				  HV_TRANSLATE_GVA_SUCCESS, args.gva);
+	}
+}
+
+/*
+ * With paging disabled and writable separate outputs, a read-only request
+ * must succeed: the ioctl reads the structure but only writes its pointees.
+ * The request bytes must remain unchanged.
+ */
+TEST_F_TIMEOUT(mshv_translate, translate_gva_readonly_request, 20)
+{
+	enum hv_translate_gva_result_code result = HV_TRANSLATE_GVA_INTERCEPT;
+	__u64 gpa = UINT64_MAX;
+	const struct mshv_translate_gva args = {
+		.gva = MSHV_TEST_TRANSLATE_GPA + 123,
+		.flags = MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_SUPERVISOR,
+		.result = &result,
+		.gpa = &gpa,
+	};
+
+	memcpy(self->scratch, &args, sizeof(args));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_TRANSLATE_GVA, self->scratch));
+	EXPECT_EQ(HV_TRANSLATE_GVA_SUCCESS, (int)result);
+	EXPECT_EQ(args.gva, gpa);
+	EXPECT_EQ(0, memcmp(self->scratch, &args, sizeof(args)));
+}
+
+/*
+ * With an idle VP using two-level 32-bit paging, adjacent virtual pages map
+ * to nonadjacent registered GPA pages. Translation must follow the tables,
+ * preserve offsets, and leave the tables unchanged without SET_PAGE_TABLE_BITS.
+ */
+TEST_F_TIMEOUT(mshv_translate, translate_gva_paged_4k, 20)
+{
+	const __u64 offsets[] = { 0, 1, 123, MSHV_HV_PAGE_SIZE - 1 };
+	const __u64 pages[] = { 2, 4 };
+	__u8 tables[2 * MSHV_HV_PAGE_SIZE];
+	size_t i, j;
+
+	memcpy(tables, self->memory.addr, sizeof(tables));
+	ASSERT_EQ(0, mshv_test_vp_setup_paging32(self->vp_fd, MSHV_TEST_TRANSLATE_GPA))
+		TH_LOG("initializing paged translation VP: %s", strerror(errno));
+	for (i = 0; i < ARRAY_SIZE(pages); i++)
+		for (j = 0; j < ARRAY_SIZE(offsets); j++)
+			translate_expect(_metadata, self->vp_fd,
+					  MSHV_TEST_TRANSLATE_GVA +
+					  i * MSHV_HV_PAGE_SIZE + offsets[j],
+					  MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_USER,
+					  HV_TRANSLATE_GVA_SUCCESS,
+					  MSHV_TEST_TRANSLATE_GPA +
+					  pages[i] * MSHV_HV_PAGE_SIZE + offsets[j]);
+	EXPECT_EQ(0, memcmp(tables, self->memory.addr, sizeof(tables)));
+}
+
+/*
+ * With 32-bit paging and absent leaf and directory entries, the ioctl must
+ * succeed but report PAGE_NOT_PRESENT, not an ioctl error. GPA is undefined
+ * on failure; a neighboring present mapping must remain translatable.
+ */
+TEST_F_TIMEOUT(mshv_translate, translate_gva_not_present, 20)
+{
+	const __u64 missing[] = {
+		MSHV_TEST_TRANSLATE_GVA + 4 * MSHV_HV_PAGE_SIZE + 123,
+		MSHV_TEST_TRANSLATE_GVA + (1ULL << 22) + 123,
+	};
+	const __u64 flags = MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_USER;
+	size_t i;
+
+	ASSERT_EQ(0, mshv_test_vp_setup_paging32(self->vp_fd, MSHV_TEST_TRANSLATE_GPA))
+		TH_LOG("initializing paged translation VP: %s", strerror(errno));
+	for (i = 0; i < ARRAY_SIZE(missing); i++) {
+		translate_expect(_metadata, self->vp_fd, missing[i], flags,
+				  HV_TRANSLATE_GVA_PAGE_NOT_PRESENT, 0);
+		translate_expect(_metadata, self->vp_fd, MSHV_TEST_TRANSLATE_GVA,
+				  flags, HV_TRANSLATE_GVA_SUCCESS,
+				  MSHV_TEST_TRANSLATE_GPA + 2 * MSHV_HV_PAGE_SIZE);
+	}
+}
+
+/*
+ * With 32-bit paging and CR0.WP set, explicit user/supervisor accesses must
+ * respect read-only and supervisor-only PTEs. Denials are translation results,
+ * not ioctl failures, and permitted accesses to those same pages still work.
+ */
+TEST_F_TIMEOUT(mshv_translate, translate_gva_permissions, 20)
+{
+	const struct {
+		unsigned int page;
+		unsigned int physical_page;
+		__u64 flags;
+		enum hv_translate_gva_result_code result;
+	} cases[] = {
+		{ 0, 2, MSHV_TEST_TRANSLATE_WRITE | MSHV_TEST_TRANSLATE_USER,
+		  HV_TRANSLATE_GVA_SUCCESS },
+		{ 2, 5, MSHV_TEST_TRANSLATE_WRITE | MSHV_TEST_TRANSLATE_USER,
+		  HV_TRANSLATE_GVA_PRIVILEGE_VIOLATION },
+		{ 2, 5, MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_USER,
+		  HV_TRANSLATE_GVA_SUCCESS },
+		{ 2, 5, MSHV_TEST_TRANSLATE_WRITE | MSHV_TEST_TRANSLATE_SUPERVISOR,
+		  HV_TRANSLATE_GVA_PRIVILEGE_VIOLATION },
+		{ 2, 5, MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_SUPERVISOR,
+		  HV_TRANSLATE_GVA_SUCCESS },
+		{ 3, 6, MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_USER,
+		  HV_TRANSLATE_GVA_PRIVILEGE_VIOLATION },
+		{ 3, 6, MSHV_TEST_TRANSLATE_READ | MSHV_TEST_TRANSLATE_SUPERVISOR,
+		  HV_TRANSLATE_GVA_SUCCESS },
+		{ 3, 6, MSHV_TEST_TRANSLATE_WRITE | MSHV_TEST_TRANSLATE_USER,
+		  HV_TRANSLATE_GVA_PRIVILEGE_VIOLATION },
+		{ 3, 6, MSHV_TEST_TRANSLATE_WRITE | MSHV_TEST_TRANSLATE_SUPERVISOR,
+		  HV_TRANSLATE_GVA_SUCCESS },
+	};
+	size_t i;
+
+	ASSERT_EQ(0, mshv_test_vp_setup_paging32(self->vp_fd, MSHV_TEST_TRANSLATE_GPA))
+		TH_LOG("initializing paged translation VP: %s", strerror(errno));
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		translate_expect(_metadata, self->vp_fd,
+				  MSHV_TEST_TRANSLATE_GVA +
+				  cases[i].page * MSHV_HV_PAGE_SIZE + 123,
+				  cases[i].flags, cases[i].result,
+				  MSHV_TEST_TRANSLATE_GPA +
+				  cases[i].physical_page * MSHV_HV_PAGE_SIZE + 123);
+}
+
 FIXTURE(mshv_scrub) {
 	int fd;
 	struct mshv_test_vm vm;

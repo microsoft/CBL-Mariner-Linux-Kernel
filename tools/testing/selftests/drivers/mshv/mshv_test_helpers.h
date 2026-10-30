@@ -50,6 +50,48 @@ static inline void expect_cloexec(struct __test_metadata *_metadata, int fd)
 	EXPECT_NE(0, flags & FD_CLOEXEC);
 }
 
+#if defined(__x86_64__)
+static inline void translate_expect(struct __test_metadata *_metadata, int vp_fd,
+				    __u64 gva, __u64 flags,
+				    enum hv_translate_gva_result_code expected,
+				    __u64 expected_gpa)
+{
+	struct {
+		__u32 before;
+		enum hv_translate_gva_result_code value;
+		__u32 after;
+	} result = { UINT32_MAX, HV_TRANSLATE_GVA_INTERCEPT, UINT32_MAX };
+	struct {
+		__u64 before;
+		__u64 value;
+		__u64 after;
+	} gpa = { UINT64_MAX, UINT64_MAX, UINT64_MAX };
+	struct mshv_translate_gva args = {
+		.gva = gva,
+		.flags = flags,
+		.result = &result.value,
+		.gpa = &gpa.value,
+	};
+	const struct mshv_translate_gva original = args;
+
+	ASSERT_EQ(0, ioctl(vp_fd, MSHV_TRANSLATE_GVA, &args))
+		TH_LOG("translate gva=%#llx flags=%#llx: %s",
+		       (unsigned long long)gva, (unsigned long long)flags,
+		       strerror(errno));
+	EXPECT_EQ(expected, result.value)
+		TH_LOG("gva=%#llx flags=%#llx", (unsigned long long)gva,
+		       (unsigned long long)flags);
+	if (expected == HV_TRANSLATE_GVA_SUCCESS &&
+	    result.value == HV_TRANSLATE_GVA_SUCCESS)
+		EXPECT_EQ(expected_gpa, gpa.value);
+	EXPECT_EQ(UINT32_MAX, result.before);
+	EXPECT_EQ(UINT32_MAX, result.after);
+	EXPECT_EQ(UINT64_MAX, gpa.before);
+	EXPECT_EQ(UINT64_MAX, gpa.after);
+	EXPECT_EQ(0, memcmp(&original, &args, sizeof(args)));
+}
+#endif
+
 #if defined(MSHV_GET_GPAP_RANGE_ACCESS)
 #define MSHV_TEST_RANGE_SENTINEL	0xa5
 #define MSHV_TEST_RANGE_BASE	0x100
