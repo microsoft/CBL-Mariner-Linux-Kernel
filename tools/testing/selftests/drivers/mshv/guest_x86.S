@@ -21,7 +21,7 @@
 
 	.global mshv_guest_io_start, mshv_guest_io_end
 mshv_guest_io_start:
-	incl MSHV_TEST_LOOP_EXITS
+	incl %ds:MSHV_TEST_LOOP_EXITS
 	movb $MSHV_TEST_IO_VALUE, %al
 	outb %al, $MSHV_TEST_IO_PORT
 1:
@@ -31,14 +31,14 @@ mshv_guest_io_end:
 
 	.global mshv_guest_loop_start, mshv_guest_loop_end
 mshv_guest_loop_start:
-	movl $1, MSHV_TEST_LOOP_STARTED
+	movl $1, %ds:MSHV_TEST_LOOP_STARTED
 1:
-	cmpl $0, MSHV_TEST_LOOP_STOP
+	cmpl $0, %ds:MSHV_TEST_LOOP_STOP
 	jne 2f
 	pause
 	jmp 1b
 2:
-	incl MSHV_TEST_LOOP_EXITS
+	incl %ds:MSHV_TEST_LOOP_EXITS
 	movb $MSHV_TEST_IO_VALUE, %al
 	outb %al, $MSHV_TEST_IO_PORT
 3:
@@ -49,17 +49,35 @@ mshv_guest_loop_end:
 	/* Real-mode COW guest: CS base 0x1000, DS base 0. */
 	.global mshv_guest_cow_start, mshv_guest_cow_write, mshv_guest_cow_end
 mshv_guest_cow_start:
-	movl MSHV_TEST_COW_GPA, %eax
+	movl %ds:MSHV_TEST_COW_GPA, %eax
 	outb %al, $MSHV_TEST_IO_PORT
 1:
 	jmp 1b
 mshv_guest_cow_write:
-	movl $MSHV_TEST_COW_VALUE, MSHV_TEST_COW_GPA
+	movl $MSHV_TEST_COW_VALUE, %ds:MSHV_TEST_COW_GPA
 	outb %al, $MSHV_TEST_IO_PORT
 2:
 	jmp 2b
 mshv_guest_cow_end:
 	check_guest_size mshv_guest_cow_start, mshv_guest_cow_end
+
+	/* DS points at the CPUID control page. Save EAX before preparing OUT. */
+	.global mshv_guest_cpuid_start, mshv_guest_cpuid_end
+mshv_guest_cpuid_start:
+	movl %ds:MSHV_TEST_CPUID_FUNCTION, %eax
+	movl %ds:MSHV_TEST_CPUID_INDEX, %ecx
+	cpuid
+	movl %eax, %ds:MSHV_TEST_CPUID_EAX
+	movl %ebx, %ds:MSHV_TEST_CPUID_EBX
+	movl %ecx, %ds:MSHV_TEST_CPUID_ECX
+	movl %edx, %ds:MSHV_TEST_CPUID_EDX
+	movl $1, %ds:MSHV_TEST_CPUID_COMPLETED
+	movb $MSHV_TEST_IO_VALUE, %al
+	outb %al, $MSHV_TEST_IO_PORT
+1:
+	jmp 1b
+mshv_guest_cpuid_end:
+	check_guest_size mshv_guest_cpuid_start, mshv_guest_cpuid_end
 #endif
 
 	.section .note.GNU-stack,"",%progbits

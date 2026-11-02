@@ -319,6 +319,58 @@ static inline void mshv_test_log_exit(struct __test_metadata *_metadata,
 		       (unsigned long long)memory.payload.rip);
 }
 
+static inline void cpuid_run_guest(struct __test_metadata *_metadata, int vp_fd,
+				   struct mshv_test_cpuid_control *control,
+				   __u32 function, __u32 index)
+{
+	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_RAX };
+	struct mshv_vp_registers args = { .count = 1, .regs = &reg };
+	struct mshv_run_vp run;
+	__u32 message_type;
+
+	*control = (struct mshv_test_cpuid_control) {
+		.function = function,
+		.index = index,
+		.eax = 0xa5a5a5a5,
+		.ebx = 0xa5a5a5a5,
+		.ecx = 0xa5a5a5a5,
+		.edx = 0xa5a5a5a5,
+	};
+	ASSERT_EQ(0, mshv_test_vp_set_entry(vp_fd, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vp_run(vp_fd, &run))
+		TH_LOG("running CPUID leaf=%#x index=%#x: %s",
+		       function, index, strerror(errno));
+	memcpy(&message_type, run.msg_buf, sizeof(message_type));
+	ASSERT_EQ(MSHV_TEST_IO_INTERCEPT, message_type) {
+		TH_LOG("CPUID leaf=%#x index=%#x", function, index);
+		mshv_test_log_exit(_metadata, &run);
+	}
+	ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args));
+	ASSERT_EQ(MSHV_TEST_IO_VALUE, (__u8)reg.value.reg64);
+	ASSERT_EQ(1U, control->completed);
+	ASSERT_EQ(function, control->function);
+	ASSERT_EQ(index, control->index);
+}
+
+static inline void cpuid_expect_result(struct __test_metadata *_metadata,
+				       const struct mshv_get_vp_cpuid_values *original,
+				       const struct mshv_get_vp_cpuid_values *result,
+				       const struct mshv_test_cpuid_control *expected)
+{
+	EXPECT_EQ(expected->eax, result->eax)
+		TH_LOG("CPUID leaf=%#x index=%#x EAX", original->function, original->index);
+	EXPECT_EQ(expected->ebx, result->ebx)
+		TH_LOG("CPUID leaf=%#x index=%#x EBX", original->function, original->index);
+	EXPECT_EQ(expected->ecx, result->ecx)
+		TH_LOG("CPUID leaf=%#x index=%#x ECX", original->function, original->index);
+	EXPECT_EQ(expected->edx, result->edx)
+		TH_LOG("CPUID leaf=%#x index=%#x EDX", original->function, original->index);
+	EXPECT_EQ(original->function, result->function);
+	EXPECT_EQ(original->index, result->index);
+	EXPECT_EQ(original->xfem, result->xfem);
+	EXPECT_EQ(original->xss, result->xss);
+}
+
 static inline void mshv_test_expect_loop_started(struct __test_metadata *_metadata,
 						 struct mshv_test_runner *runner)
 {

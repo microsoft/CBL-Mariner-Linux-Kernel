@@ -796,6 +796,323 @@ TEST_F(mshv, guest_memory_partial_invalidation)
 
 #if defined(__x86_64__)
 
+#define MSHV_TEST_CPUID_XSAVE	(1U << 26)
+#define MSHV_TEST_CPUID_AVX	(1U << 28)
+
+struct mshv_test_cpuid_request {
+	__u64 before;
+	struct mshv_get_vp_cpuid_values args;
+	__u64 after;
+};
+
+FIXTURE(mshv_cpuid) {
+	int fd;
+	int vp_fd;
+	struct mshv_test_vm vm;
+	struct mshv_test_memory memory;
+	struct mshv_test_cpuid_control *control;
+	__u8 *scratch;
+};
+
+FIXTURE_SETUP(mshv_cpuid)
+{
+	const struct mshv_test_program program = {
+		.start = mshv_guest_cpuid_start,
+		.size = mshv_guest_cpuid_end - mshv_guest_cpuid_start,
+	};
+	struct mshv_create_vp create = { .vp_index = 0 };
+
+	self->fd = -1;
+	self->vp_fd = -1;
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	self->memory.addr = MAP_FAILED;
+	self->scratch = MAP_FAILED;
+	if (geteuid())
+		SKIP(return, "MSHV tests require root");
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return, "CPUID tests require 4 KiB host pages");
+	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
+	if (self->fd < 0 &&
+	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
+		SKIP(return, "%s is unavailable", MSHV_PATH);
+	ASSERT_GE(self->fd, 0);
+	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
+	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
+	self->memory.region = (struct mshv_user_mem_region) {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_CONTROL_GPA / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	ASSERT_EQ(0, mshv_test_memory_map(self->vm.partition_fd, &self->memory, true));
+	self->control = self->memory.addr;
+	self->vp_fd = ioctl(self->vm.partition_fd, MSHV_CREATE_VP, &create);
+	ASSERT_GE(self->vp_fd, 0);
+	ASSERT_EQ(0, mshv_test_vp_setup(self->vp_fd, MSHV_TEST_CODE_GPA,
+				      MSHV_TEST_CONTROL_GPA))
+		TH_LOG("initializing CPUID VP: %s", strerror(errno));
+	self->scratch = mmap(NULL, 2 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, self->scratch);
+	ASSERT_EQ(0, mprotect(self->scratch + MSHV_HV_PAGE_SIZE,
+			      MSHV_HV_PAGE_SIZE, PROT_NONE));
+}
+
+FIXTURE_TEARDOWN(mshv_cpuid)
+{
+	_metadata->trigger = 0;
+	if (self->vp_fd >= 0)
+		EXPECT_EQ(0, close(self->vp_fd));
+	if (self->memory.registered) {
+		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->memory.region));
+	}
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
+	if (self->memory.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
+	if (self->scratch != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->scratch, 2 * MSHV_HV_PAGE_SIZE));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * With an initialized x86 VP and no CPUID overrides, supported basic and
+ * extended leaves must match guest CPUID in all four registers. Repeating
+ * queries with different output sentinels must preserve inputs and guards.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, cpuid_basic_leaves, 20)
+{
+	const __u32 leaves[] = { 0, 1, 0x80000000, 0x80000001 };
+	const __u32 sentinels[] = { 0xa5a5a5a5, 0x5a5a5a5a };
+	struct mshv_test_cpuid_control expected;
+	__u32 max_basic, max_extended;
+	size_t i, j;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0, 0);
+	max_basic = self->control->eax;
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0x80000000, 0);
+	max_extended = self->control->eax;
+	for (i = 0; i < ARRAY_SIZE(leaves); i++) {
+		if ((leaves[i] == 1 && max_basic < 1) ||
+		    (leaves[i] == 0x80000001 && max_extended < 0x80000001))
+			continue;
+		cpuid_run_guest(_metadata, self->vp_fd, self->control, leaves[i], 0);
+		expected = *self->control;
+		for (j = 0; j < ARRAY_SIZE(sentinels); j++) {
+			struct mshv_test_cpuid_request request = {
+				.before = UINT64_MAX,
+				.args = {
+					.function = leaves[i],
+					.eax = sentinels[j],
+					.ebx = sentinels[j],
+					.ecx = sentinels[j],
+					.edx = sentinels[j],
+				},
+				.after = UINT64_MAX,
+			};
+			const struct mshv_get_vp_cpuid_values original = request.args;
+
+			ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &request.args))
+				TH_LOG("CPUID leaf=%#x: %s", leaves[i], strerror(errno));
+			cpuid_expect_result(_metadata, &original, &request.args, &expected);
+			EXPECT_EQ(UINT64_MAX, request.before);
+			EXPECT_EQ(UINT64_MAX, request.after);
+			EXPECT_EQ(0, memcmp(&expected, self->control, sizeof(expected)));
+		}
+	}
+}
+
+/*
+ * Given a supported indexed leaf with distinct guest results for subleaves
+ * zero and one, queries in order 0, 1, 0 must match those results, preserve
+ * inputs and guards, and not reuse a preceding subleaf's output.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, cpuid_subleaf_selection, 20)
+{
+	const __u32 candidates[] = { 7, 0xd };
+	const __u32 indices[] = { 0, 1, 0 };
+	struct mshv_test_cpuid_control expected[2];
+	__u32 max_basic, features = 0, function = 0;
+	size_t i;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0, 0);
+	max_basic = self->control->eax;
+	if (max_basic >= 1) {
+		cpuid_run_guest(_metadata, self->vp_fd, self->control, 1, 0);
+		features = self->control->ecx;
+	}
+	for (i = 0; i < ARRAY_SIZE(candidates); i++) {
+		if (max_basic < candidates[i] ||
+		    (candidates[i] == 0xd && !(features & MSHV_TEST_CPUID_XSAVE)))
+			continue;
+		cpuid_run_guest(_metadata, self->vp_fd, self->control, candidates[i], 0);
+		expected[0] = *self->control;
+		if (candidates[i] == 7 && expected[0].eax < 1)
+			continue;
+		cpuid_run_guest(_metadata, self->vp_fd, self->control, candidates[i], 1);
+		expected[1] = *self->control;
+		if (expected[0].eax != expected[1].eax ||
+		    expected[0].ebx != expected[1].ebx ||
+		    expected[0].ecx != expected[1].ecx ||
+		    expected[0].edx != expected[1].edx) {
+			function = candidates[i];
+			break;
+		}
+	}
+	if (!function)
+		SKIP(return, "no distinct supported CPUID subleaves in leaves 7 or 0xd");
+	for (i = 0; i < ARRAY_SIZE(indices); i++) {
+		struct mshv_test_cpuid_request request = {
+			.before = UINT64_MAX,
+			.args = {
+				.function = function,
+				.index = indices[i],
+				.eax = 0xa5a5a5a5,
+				.ebx = 0xa5a5a5a5,
+				.ecx = 0xa5a5a5a5,
+				.edx = 0xa5a5a5a5,
+			},
+			.after = UINT64_MAX,
+		};
+		const struct mshv_get_vp_cpuid_values original = request.args;
+
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &request.args))
+			TH_LOG("CPUID leaf=%#x index=%#x: %s",
+			       function, indices[i], strerror(errno));
+		cpuid_expect_result(_metadata, &original, &request.args, &expected[indices[i]]);
+		EXPECT_EQ(UINT64_MAX, request.before);
+		EXPECT_EQ(UINT64_MAX, request.after);
+	}
+}
+
+/*
+ * With a valid idle VP, NULL, inaccessible and partially readable input
+ * requests must return EFAULT without changing readable request bytes or
+ * the guest control page. A valid query must still work after each failure.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, cpuid_input_faults, 20)
+{
+	const struct mshv_get_vp_cpuid_values original = {
+		.eax = 0xa5a5a5a5,
+		.ebx = 0xa5a5a5a5,
+		.ecx = 0xa5a5a5a5,
+		.edx = 0xa5a5a5a5,
+	};
+	const size_t readable = sizeof(original) - 1;
+	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - readable;
+	void *bad[] = { NULL, self->scratch + MSHV_HV_PAGE_SIZE, partial };
+	struct mshv_test_cpuid_control expected;
+	size_t i;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0, 0);
+	expected = *self->control;
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		struct mshv_get_vp_cpuid_values args = original;
+
+		memcpy(partial, &original, readable);
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_GET_VP_CPUID_VALUES,
+				   bad[i], EFAULT);
+		EXPECT_EQ(0, memcmp(partial, &original, readable));
+		EXPECT_EQ(0, memcmp(&expected, self->control, sizeof(expected)));
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+		cpuid_expect_result(_metadata, &original, &args, &expected);
+	}
+}
+
+/*
+ * A known-good query on a fully readable but host-read-only page must fail
+ * copyback with EFAULT without changing the request or guest control page.
+ * Restoring write access must let the identical request return guest values.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, cpuid_readonly_output, 20)
+{
+	const struct mshv_get_vp_cpuid_values original = {
+		.eax = 0xa5a5a5a5,
+		.ebx = 0xa5a5a5a5,
+		.ecx = 0xa5a5a5a5,
+		.edx = 0xa5a5a5a5,
+	};
+	struct mshv_get_vp_cpuid_values args = original;
+	struct mshv_test_cpuid_control expected;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0, 0);
+	expected = *self->control;
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+	cpuid_expect_result(_metadata, &original, &args, &expected);
+	memcpy(self->scratch, &original, sizeof(original));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
+	expect_ioctl_errno(_metadata, self->vp_fd, MSHV_GET_VP_CPUID_VALUES,
+			   self->scratch, EFAULT);
+	EXPECT_EQ(0, memcmp(self->scratch, &original, sizeof(original)));
+	EXPECT_EQ(0, memcmp(&expected, self->control, sizeof(expected)));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE));
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, self->scratch));
+	cpuid_expect_result(_metadata, &original, (void *)self->scratch, &expected);
+	EXPECT_EQ(0, memcmp(&expected, self->control, sizeof(expected)));
+}
+
+/*
+ * Given guest XSAVE/AVX and a nonempty AVX save area, leaf 0xd subleaf zero
+ * must use the unchanged VP XFEM rather than request masks 0x3 and 0x7.
+ * Both queries must match guest CPUID and leave the actual VP XFEM intact.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, cpuid_uses_vp_xfem, 20)
+{
+	const __u64 masks[] = { 0x3, 0x7 };
+	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_XFEM };
+	struct mshv_vp_registers regs = { .count = 1, .regs = &reg };
+	struct mshv_test_cpuid_control expected;
+	__u64 xfem;
+	size_t i;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0, 0);
+	if (self->control->eax < 0xd)
+		SKIP(return, "guest CPUID leaf 0xd is unavailable");
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 1, 0);
+	if (!(self->control->ecx & MSHV_TEST_CPUID_XSAVE) ||
+	    !(self->control->ecx & MSHV_TEST_CPUID_AVX))
+		SKIP(return, "guest XSAVE/AVX is unavailable");
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0xd, 0);
+	if ((self->control->eax & 0x7) != 0x7)
+		SKIP(return, "guest does not expose x87, SSE and AVX xstate");
+	expected = *self->control;
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0xd, 2);
+	ASSERT_GT(self->control->eax, 0U)
+		TH_LOG("advertised AVX state has an empty save area");
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_REGISTERS, &regs))
+		TH_LOG("reading VP XFEM: %s", strerror(errno));
+	xfem = reg.value.reg64;
+	for (i = 0; i < ARRAY_SIZE(masks); i++) {
+		struct mshv_test_cpuid_request request = {
+			.before = UINT64_MAX,
+			.args = {
+				.function = 0xd,
+				.xfem = masks[i],
+				.eax = 0xa5a5a5a5,
+				.ebx = 0xa5a5a5a5,
+				.ecx = 0xa5a5a5a5,
+				.edx = 0xa5a5a5a5,
+			},
+			.after = UINT64_MAX,
+		};
+		const struct mshv_get_vp_cpuid_values original = request.args;
+
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &request.args))
+			TH_LOG("CPUID leaf=0xd index=0 request XFEM=%#llx VP XFEM=%#llx: %s",
+			       (unsigned long long)masks[i], (unsigned long long)xfem,
+			       strerror(errno));
+		cpuid_expect_result(_metadata, &original, &request.args, &expected);
+		EXPECT_EQ(UINT64_MAX, request.before);
+		EXPECT_EQ(UINT64_MAX, request.after);
+		reg.value.reg64 = UINT64_MAX;
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_REGISTERS, &regs));
+		EXPECT_EQ(xfem, reg.value.reg64);
+	}
+}
+
 static const unsigned int mshv_gpa_lengths[] = { 1, 2, 4, 8, 16 };
 
 FIXTURE(mshv_gpa) {
