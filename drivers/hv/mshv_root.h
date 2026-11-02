@@ -86,6 +86,7 @@ struct mshv_mem_region {
 	u64 start_gfn;
 	u64 start_uaddr;
 	u32 hv_map_flags;
+	bool mreg_unmapped;	/* SNP backing can remain pinned. */
 	struct mshv_partition *partition;
 	enum mshv_region_type mreg_type;
 	struct mmu_interval_notifier mreg_mni;
@@ -110,6 +111,7 @@ struct mshv_partition {
 
 	spinlock_t pt_mem_regions_lock;
 	struct hlist_head pt_mem_regions; // not ordered
+	struct hlist_head pt_retired_regions;
 
 	u32 pt_vp_count;
 	struct mshv_vp *pt_vp_array[MSHV_MAX_VPS];
@@ -456,6 +458,7 @@ int mshv_region_share(struct mshv_mem_region *region);
 int mshv_region_unshare(struct mshv_mem_region *region);
 int mshv_region_map(struct mshv_mem_region *region);
 int mshv_region_unmap(struct mshv_mem_region *region);
+int mshv_region_reclaim(struct mshv_mem_region *region);
 void mshv_region_invalidate(struct mshv_mem_region *region);
 int mshv_region_pin(struct mshv_mem_region *region);
 void mshv_region_put(struct mshv_mem_region *region);

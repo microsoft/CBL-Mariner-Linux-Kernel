@@ -1843,6 +1843,14 @@ static int mshv_partition_create_region(struct mshv_partition *partition,
 		spin_unlock(&partition->pt_mem_regions_lock);
 		return -EEXIST;
 	}
+	hlist_for_each_entry(rg, &partition->pt_retired_regions, hnode) {
+		if (rg->mreg_unmapped ||
+		    mem->guest_pfn + nr_pages <= rg->start_gfn ||
+		    rg->start_gfn + rg->nr_pages <= mem->guest_pfn)
+			continue;
+		spin_unlock(&partition->pt_mem_regions_lock);
+		return -EEXIST;
+	}
 	spin_unlock(&partition->pt_mem_regions_lock);
 
 	rg = mshv_region_create(mem->guest_pfn, nr_pages,
@@ -1853,10 +1861,12 @@ static int mshv_partition_create_region(struct mshv_partition *partition,
 	if (is_mmio)
 		rg->mreg_type = MSHV_REGION_TYPE_MMIO;
 	else if (mshv_do_pt_regions_pinned(partition) ||
-		 !mshv_region_movable_init(rg))
+		 !mshv_region_movable_init(rg)) {
 		rg->mreg_type = MSHV_REGION_TYPE_MEM_PINNED;
-	else
+		rg->mreg_unmapped = true;
+	} else {
 		rg->mreg_type = MSHV_REGION_TYPE_MEM_MOVABLE;
+	}
 
 	rg->partition = partition;
 
@@ -1903,33 +1913,28 @@ static int mshv_prepare_pinned_region(struct mshv_mem_region *region)
 			pt_err(partition,
 			       "Failed to unshare memory region (guest_pfn: %llu): %d\n",
 			       region->start_gfn, ret);
-			goto invalidate_region;
+			return ret;
 		}
 	}
 
 	ret = mshv_region_map(region);
-	if (ret && mshv_partition_encrypted(partition)) {
-		int shrc;
-
-		shrc = mshv_region_share(region);
-		if (!shrc)
-			goto invalidate_region;
-
-		pt_err(partition,
-		       "Failed to share memory region (guest_pfn: %llu): %d\n",
-		       region->start_gfn, shrc);
-		/*
-		 * Don't unpin if marking shared failed because pages are no
-		 * longer mapped in the host, ie root, anymore.
-		 */
-	}
 
 	return ret;
+}
 
-invalidate_region:
-	mshv_region_invalidate(region);
+static bool mshv_defer_snp_region(struct mshv_mem_region *region)
+{
+	return mshv_partition_encrypted(region->partition) &&
+	       region->mreg_type == MSHV_REGION_TYPE_MEM_PINNED;
+}
 
-	return ret;
+static void mshv_retire_region(struct mshv_mem_region *region)
+{
+	struct mshv_partition *partition = region->partition;
+
+	spin_lock(&partition->pt_mem_regions_lock);
+	hlist_add_head(&region->hnode, &partition->pt_retired_regions);
+	spin_unlock(&partition->pt_mem_regions_lock);
 }
 
 /*
@@ -2007,7 +2012,17 @@ mshv_map_user_memory(struct mshv_partition *partition,
 	return 0;
 
 errout:
-	mshv_region_put(region);
+	if (mshv_defer_snp_region(region)) {
+		int err;
+
+		err = mshv_region_unmap(region);
+		if (err)
+			pt_err(partition,
+			       "Failed to unmap retired region: %d\n", err);
+		mshv_retire_region(region);
+	} else {
+		mshv_region_put(region);
+	}
 	return ret;
 }
 
@@ -2017,6 +2032,7 @@ mshv_unmap_user_memory(struct mshv_partition *partition,
 		       struct mshv_user_mem_region *mem)
 {
 	struct mshv_mem_region *region;
+	int ret;
 
 	if (!(mem->flags & BIT(MSHV_SET_MEM_BIT_UNMAP)))
 		return -EINVAL;
@@ -2035,6 +2051,20 @@ mshv_unmap_user_memory(struct mshv_partition *partition,
 	    region->nr_pages != HVPFN_DOWN(mem->size)) {
 		spin_unlock(&partition->pt_mem_regions_lock);
 		return -EINVAL;
+	}
+
+	if (mshv_defer_snp_region(region)) {
+		/* The partition mutex keeps this list-owned reference stable. */
+		spin_unlock(&partition->pt_mem_regions_lock);
+		ret = mshv_region_unmap(region);
+		if (ret)
+			return ret;
+		/* Keep private backing pinned until partition finalization. */
+		spin_lock(&partition->pt_mem_regions_lock);
+		hlist_del(&region->hnode);
+		hlist_add_head(&region->hnode, &partition->pt_retired_regions);
+		spin_unlock(&partition->pt_mem_regions_lock);
+		return 0;
 	}
 
 	hlist_del(&region->hnode);
@@ -3192,6 +3222,16 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 				ret = err;
 		}
 	}
+	hlist_for_each_entry_safe(region, n, &partition->pt_retired_regions,
+				  hnode) {
+		err = mshv_region_unmap(region);
+		if (err) {
+			pt_err(partition,
+			       "Failed to unmap retired region: %d\n", err);
+			if (!ret)
+				ret = err;
+		}
+	}
 
 	err = mshv_snp_stop_vps(partition);
 	if (err && !ret)
@@ -3345,6 +3385,20 @@ static void destroy_partition(struct mshv_partition *partition)
 		partition->pt_initialized = false;
 	}
 
+	if (mshv_partition_encrypted(partition)) {
+		hlist_for_each_entry(region, &partition->pt_mem_regions, hnode) {
+			ret = mshv_region_reclaim(region);
+			if (ret)
+				goto retain_backing;
+		}
+		hlist_for_each_entry(region, &partition->pt_retired_regions,
+				     hnode) {
+			ret = mshv_region_reclaim(region);
+			if (ret)
+				goto retain_backing;
+		}
+	}
+
 	remove_partition(partition);
 	synchronize_rcu();
 
@@ -3354,6 +3408,11 @@ static void destroy_partition(struct mshv_partition *partition)
 	}
 
 	hlist_for_each_entry_safe(region, n, &partition->pt_mem_regions,
+				  hnode) {
+		hlist_del(&region->hnode);
+		mshv_region_put(region);
+	}
+	hlist_for_each_entry_safe(region, n, &partition->pt_retired_regions,
 				  hnode) {
 		hlist_del(&region->hnode);
 		mshv_region_put(region);
@@ -3375,6 +3434,12 @@ static void destroy_partition(struct mshv_partition *partition)
 
 	mshv_free_routing_table(partition);
 	kfree_rcu(partition, pt_rcu);
+	return;
+
+retain_backing:
+	pt_err(partition, "Failed to reclaim SNP backing, retaining resources: %d\n",
+	       ret);
+	__module_get(THIS_MODULE);
 }
 
 struct
@@ -3697,6 +3762,7 @@ mshv_ioctl_create_partition(void __user *user_arg, struct device *module_dev)
 
 	spin_lock_init(&partition->pt_mem_regions_lock);
 	INIT_HLIST_HEAD(&partition->pt_mem_regions);
+	INIT_HLIST_HEAD(&partition->pt_retired_regions);
 
 	mshv_eventfd_init(partition);
 
@@ -4094,18 +4160,25 @@ static int __init mshv_init_vmm_caps(struct device *dev)
 }
 
 #if defined(CONFIG_X86_64) && IS_ENABLED(CONFIG_CRASH_DUMP)
-static void mshv_panic_unlock_snp(struct mshv_partition *vm)
+static void mshv_panic_unlock_regions(struct mshv_partition *vm,
+				      struct hlist_head *regions)
 {
 	struct mshv_mem_region *memreg;
 	int ret;
 
-	hlist_for_each_entry(memreg, &vm->pt_mem_regions, hnode) {
+	hlist_for_each_entry(memreg, regions, hnode) {
 		mshv_region_unmap(memreg);
 		ret = mshv_region_share(memreg);
 		if (ret)
 			pt_err(vm, "Unlock snp failed. ret:0x%x gfn:%llx numpfns:%lld\n",
 			       ret, memreg->start_gfn, memreg->nr_pages);
 	}
+}
+
+static void mshv_panic_unlock_snp(struct mshv_partition *vm)
+{
+	mshv_panic_unlock_regions(vm, &vm->pt_mem_regions);
+	mshv_panic_unlock_regions(vm, &vm->pt_retired_regions);
 }
 
 static int mshv_root_panic_cb(struct notifier_block *this, unsigned long event,

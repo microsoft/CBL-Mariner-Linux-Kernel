@@ -289,6 +289,7 @@ int mshv_region_map(struct mshv_mem_region *region)
 {
 	u32 map_flags = region->hv_map_flags;
 
+	region->mreg_unmapped = false;
 	return mshv_region_remap_pages(region, map_flags,
 				       0, region->nr_pages,
 				       region->mreg_pages);
@@ -403,18 +404,43 @@ static int mshv_unmap_gfns(struct mshv_mem_region *region,
 
 int mshv_region_unmap(struct mshv_mem_region *region)
 {
-	/* Partition finalization already revoked its mappings. */
-	if (!region->partition->pt_initialized)
+	int ret;
+
+	if (region->mreg_unmapped)
 		return 0;
+
+	/* Partition finalization already revoked its mappings. */
+	if (!region->partition->pt_initialized) {
+		region->mreg_unmapped = true;
+		return 0;
+	}
 
 	/*
 	 * NULL page entries can still have no-access GPA mappings. Unmap the
 	 * entire range, including MMIO mappings with no struct page entries.
 	 */
-	return mshv_region_for_each_gfn_chunk(region, region->start_gfn,
-					      region->nr_pages,
-					      0, HV_UNMAP_GPA_LARGE_PAGE,
-					      mshv_unmap_gfns);
+	ret = mshv_region_for_each_gfn_chunk(region, region->start_gfn,
+					     region->nr_pages, 0,
+					     HV_UNMAP_GPA_LARGE_PAGE,
+					     mshv_unmap_gfns);
+	if (!ret)
+		region->mreg_unmapped = true;
+	return ret;
+}
+
+int mshv_region_reclaim(struct mshv_mem_region *region)
+{
+	int ret;
+
+	if (region->partition->pt_initialized)
+		return -EBUSY;
+
+	ret = mshv_region_share(region);
+	if (ret)
+		return ret;
+
+	mshv_region_invalidate(region);
+	return 0;
 }
 
 static void mshv_region_destroy(struct kref *ref)
@@ -422,18 +448,18 @@ static void mshv_region_destroy(struct kref *ref)
 	struct mshv_mem_region *region =
 		container_of(ref, struct mshv_mem_region, mreg_refcount);
 	struct mshv_partition *partition = region->partition;
-	int ret;
+	u64 i;
 
 	if (region->mreg_type == MSHV_REGION_TYPE_MEM_MOVABLE)
 		mshv_region_movable_fini(region);
 
-	if (mshv_partition_encrypted(partition)) {
-		ret = mshv_region_share(region);
-		if (ret) {
-			pt_err(partition,
-			       "Failed to regain access to memory, unpinning user pages will fail and crash the host error: %d\n",
-			       ret);
-			return;
+	if (mshv_partition_encrypted(partition) && region->mreg_pages) {
+		for (i = 0; i < region->nr_pages; i++) {
+			if (region->mreg_pages[i]) {
+				pt_err(partition,
+				       "SNP region released before backing reclamation\n");
+				return;
+			}
 		}
 	}
 
