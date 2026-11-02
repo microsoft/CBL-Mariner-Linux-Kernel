@@ -796,6 +796,258 @@ TEST_F(mshv, guest_memory_partial_invalidation)
 
 #if defined(__x86_64__)
 
+static const unsigned int mshv_gpa_lengths[] = { 1, 2, 4, 8, 16 };
+
+FIXTURE(mshv_gpa) {
+	int fd;
+	int vp_fd;
+	struct mshv_test_vm vm;
+	struct mshv_test_memory memory;
+	__u8 *scratch;
+};
+
+FIXTURE_SETUP(mshv_gpa)
+{
+	struct mshv_create_vp create = { .vp_index = 0 };
+	size_t i;
+
+	self->fd = -1;
+	self->vp_fd = -1;
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	self->memory.addr = MAP_FAILED;
+	self->scratch = MAP_FAILED;
+	if (geteuid())
+		SKIP(return, "MSHV tests require root");
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return, "GPA access tests require 4 KiB host pages");
+	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
+	if (self->fd < 0 &&
+	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
+		SKIP(return, "%s is unavailable", MSHV_PATH);
+	ASSERT_GE(self->fd, 0);
+	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
+	self->memory.region = (struct mshv_user_mem_region) {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	ASSERT_EQ(0, mshv_test_memory_map(self->vm.partition_fd, &self->memory, true));
+	for (i = 0; i < MSHV_HV_PAGE_SIZE; i++)
+		((__u8 *)self->memory.addr)[i] = (i * 37 + i / 256 + 11) & 0xff;
+	self->vp_fd = ioctl(self->vm.partition_fd, MSHV_CREATE_VP, &create);
+	ASSERT_GE(self->vp_fd, 0);
+	ASSERT_EQ(0, mshv_test_vp_setup(self->vp_fd, MSHV_TEST_CODE_GPA, 0))
+		TH_LOG("initializing GPA access VP: %s", strerror(errno));
+	self->scratch = mmap(NULL, 2 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, self->scratch);
+	ASSERT_EQ(0, mprotect(self->scratch + MSHV_HV_PAGE_SIZE,
+			      MSHV_HV_PAGE_SIZE, PROT_NONE));
+}
+
+FIXTURE_TEARDOWN(mshv_gpa)
+{
+	_metadata->trigger = 0;
+	if (self->vp_fd >= 0)
+		EXPECT_EQ(0, close(self->vp_fd));
+	if (self->memory.registered) {
+		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->memory.region));
+	}
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
+	if (self->memory.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
+	if (self->scratch != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->scratch, 2 * MSHV_HV_PAGE_SIZE));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * With an idle x86 VP and prefaulted patterned RAM, reads of 1..16 bytes
+ * at aligned, unaligned, and page-end offsets must return the backing bytes.
+ * The unused data tail, request fields, and entire guest page stay unchanged.
+ */
+TEST_F_TIMEOUT(mshv_gpa, read_gpa_contents, 20)
+{
+	__u8 expected[MSHV_HV_PAGE_SIZE]; /* Expected contents of the guest page */
+	size_t i, j;
+
+	memcpy(expected, self->memory.addr, sizeof(expected));
+	for (i = 0; i < ARRAY_SIZE(mshv_gpa_lengths); i++) {
+		/* Offsets in the guest page to test */
+		const unsigned int offsets[] = {
+			0, 64, 65, MSHV_HV_PAGE_SIZE - mshv_gpa_lengths[i],
+		};
+
+		for (j = 0; j < ARRAY_SIZE(offsets); j++) {
+			struct mshv_read_write_gpa args = {
+				.base_gpa = MSHV_TEST_COW_GPA + offsets[j],
+				.byte_count = mshv_gpa_lengths[i],
+			};
+			struct mshv_read_write_gpa original;
+
+			/* Initialize the data buffer with a known pattern */
+			memset(args.data, 0xa5, sizeof(args.data));
+			original = args;
+			ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_READ_GPA, &args))
+				TH_LOG("read offset=%u count=%u: %s", offsets[j],
+				       args.byte_count, strerror(errno));
+			gpa_expect_read(_metadata, &original, &args, expected + offsets[j]);
+			EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+		}
+	}
+}
+
+/*
+ * After a bounded guest write establishes writable GPA backing, writes of
+ * 1..16 bytes at aligned, unaligned, and page-end offsets must modify exactly
+ * those bytes. Check host backing independently, then read the data back.
+ */
+TEST_F_TIMEOUT(mshv_gpa, write_gpa_contents, 20)
+{
+	__u8 expected[MSHV_HV_PAGE_SIZE];
+	size_t i, j, k;
+
+	gpa_prepare_write(_metadata, &self->vm, self->vp_fd, self->memory.addr);
+	memcpy(expected, self->memory.addr, sizeof(expected));
+	for (i = 0; i < ARRAY_SIZE(mshv_gpa_lengths); i++) {
+		const unsigned int offsets[] = {
+			0, 64, 65, MSHV_HV_PAGE_SIZE - mshv_gpa_lengths[i],
+		};
+
+		for (j = 0; j < ARRAY_SIZE(offsets); j++) {
+			struct mshv_read_write_gpa args = {
+				.base_gpa = MSHV_TEST_COW_GPA + offsets[j],
+				.byte_count = mshv_gpa_lengths[i],
+			};
+			struct mshv_read_write_gpa original;
+
+			memset(args.data, 0xa5, sizeof(args.data));
+			for (k = 0; k < args.byte_count; k++)
+				args.data[k] = expected[offsets[j] + k] ^ 0xff;
+			original = args;
+			ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_WRITE_GPA, &args))
+				TH_LOG("write offset=%u count=%u: %s", offsets[j],
+				       args.byte_count, strerror(errno));
+			EXPECT_EQ(0, memcmp(&original, &args, sizeof(args)));
+			memcpy(expected + offsets[j], original.data, original.byte_count);
+			EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+			memset(args.data, 0xa5, sizeof(args.data));
+			original = args;
+			ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_READ_GPA, &args));
+			gpa_expect_read(_metadata, &original, &args, expected + offsets[j]);
+			EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+		}
+	}
+}
+
+/*
+ * With a valid idle VP and writable GPA backing, both ioctls must reject
+ * NULL, inaccessible, and partially readable input requests with EFAULT
+ * before accessing guest memory. Valid operations must still work afterward.
+ */
+TEST_F_TIMEOUT(mshv_gpa, gpa_input_faults, 20)
+{
+	const unsigned long requests[] = { MSHV_READ_GPA, MSHV_WRITE_GPA };
+	struct mshv_read_write_gpa args;
+	const size_t readable = sizeof(args) - 1;
+	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - readable;
+	void *bad[] = { NULL, self->scratch + MSHV_HV_PAGE_SIZE, partial };
+	__u8 expected[MSHV_HV_PAGE_SIZE];
+	size_t i, j, k;
+
+	gpa_prepare_write(_metadata, &self->vm, self->vp_fd, self->memory.addr);
+	memcpy(expected, self->memory.addr, sizeof(expected));
+	for (i = 0; i < ARRAY_SIZE(requests); i++) {
+		for (j = 0; j < ARRAY_SIZE(bad); j++) {
+			struct mshv_read_write_gpa original;
+
+			args = (struct mshv_read_write_gpa) {
+				.base_gpa = MSHV_TEST_COW_GPA + 64,
+				.byte_count = sizeof(args.data),
+			};
+			for (k = 0; k < sizeof(args.data); k++)
+				args.data[k] = expected[64 + k] ^ 0xff;
+			memcpy(partial, &args, readable);
+			expect_ioctl_errno(_metadata, self->vp_fd, requests[i],
+					   bad[j], EFAULT);
+			EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+			original = args;
+			ASSERT_EQ(0, ioctl(self->vp_fd, requests[i], &args))
+				TH_LOG("valid GPA ioctl %#lx after fault: %s",
+				       requests[i], strerror(errno));
+			if (requests[i] == MSHV_READ_GPA) {
+				gpa_expect_read(_metadata, &original, &args, expected + 64);
+			} else {
+				EXPECT_EQ(0, memcmp(&original, &args, sizeof(args)));
+				memcpy(expected + 64, original.data, original.byte_count);
+			}
+			EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+		}
+	}
+}
+
+/*
+ * Given accessible GPA backing, a fully readable but host-read-only request
+ * must fail READ_GPA copyback with EFAULT without modifying the request or
+ * guest page. Restoring host write access must allow the same read to succeed.
+ */
+TEST_F_TIMEOUT(mshv_gpa, read_gpa_readonly_output, 20)
+{
+	struct mshv_read_write_gpa args = {
+		.base_gpa = MSHV_TEST_COW_GPA + 64,
+		.byte_count = sizeof(args.data),
+	};
+	__u8 expected[MSHV_HV_PAGE_SIZE];
+
+	memcpy(expected, self->memory.addr, sizeof(expected));
+	memset(args.data, 0xa5, sizeof(args.data));
+	memcpy(self->scratch, &args, sizeof(args));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
+	expect_ioctl_errno(_metadata, self->vp_fd, MSHV_READ_GPA, self->scratch, EFAULT);
+	EXPECT_EQ(0, memcmp(self->scratch, &args, sizeof(args)));
+	EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE));
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_READ_GPA, self->scratch));
+	gpa_expect_read(_metadata, &args, (void *)self->scratch, expected + 64);
+	EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+}
+
+/*
+ * With writable GPA backing and a host-read-only request, WRITE_GPA must
+ * return EFAULT at copyback after performing the write. Verify the changed
+ * bytes and unchanged surroundings independently of the ioctl return value.
+ */
+TEST_F_TIMEOUT(mshv_gpa, write_gpa_readonly_output, 20)
+{
+	struct mshv_read_write_gpa args = {
+		.base_gpa = MSHV_TEST_COW_GPA + 64,
+		.byte_count = sizeof(args.data),
+	};
+	__u8 expected[MSHV_HV_PAGE_SIZE];
+	size_t i;
+
+	gpa_prepare_write(_metadata, &self->vm, self->vp_fd, self->memory.addr);
+	memcpy(expected, self->memory.addr, sizeof(expected));
+	for (i = 0; i < sizeof(args.data); i++)
+		args.data[i] = expected[64 + i] ^ 0xff;
+	memcpy(self->scratch, &args, sizeof(args));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
+	expect_ioctl_errno(_metadata, self->vp_fd, MSHV_WRITE_GPA, self->scratch, EFAULT);
+	EXPECT_EQ(0, memcmp(self->scratch, &args, sizeof(args)));
+	memcpy(expected + 64, args.data, args.byte_count);
+	EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE));
+	memset(args.data, 0xa5, sizeof(args.data));
+	memcpy(self->scratch, &args, sizeof(args));
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_READ_GPA, self->scratch));
+	gpa_expect_read(_metadata, &args, (void *)self->scratch, expected + 64);
+	EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
+}
+
 #define MSHV_TEST_TRANSLATE_GPA	0x10000ULL
 #define MSHV_TEST_TRANSLATE_GVA	0x400000ULL
 #define MSHV_TEST_PTE_PRESENT	0x01

@@ -263,6 +263,43 @@ static inline void cow_expect_guest_value(struct __test_metadata *_metadata,
 	ASSERT_EQ(expected, (__u32)reg.value.reg64);
 }
 
+static inline void gpa_prepare_write(struct __test_metadata *_metadata,
+				     struct mshv_test_vm *vm, int vp_fd,
+				     void *memory)
+{
+	const struct mshv_test_program program = {
+		.start = mshv_guest_cow_start,
+		.size = mshv_guest_cow_end - mshv_guest_cow_start,
+	};
+	const __u32 value = MSHV_TEST_COW_VALUE;
+	__u8 expected[MSHV_HV_PAGE_SIZE];
+	struct mshv_run_vp run;
+
+	memcpy(expected, memory, sizeof(expected));
+	memcpy(expected, &value, sizeof(value));
+	ASSERT_EQ(0, mshv_test_vm_load_program(vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(vm));
+	cow_run_guest(_metadata, vp_fd,
+		      mshv_guest_cow_write - mshv_guest_cow_start,
+		      MSHV_TEST_IO_INTERCEPT, &run);
+	ASSERT_EQ(0, memcmp(expected, memory, sizeof(expected)))
+		TH_LOG("guest write did not establish the expected GPA contents");
+}
+
+static inline void gpa_expect_read(struct __test_metadata *_metadata,
+				   const struct mshv_read_write_gpa *original,
+				   const struct mshv_read_write_gpa *result,
+				   const void *expected)
+{
+	struct mshv_read_write_gpa wanted = *original;
+
+	ASSERT_LE(original->byte_count, sizeof(wanted.data));
+	memcpy(wanted.data, expected, original->byte_count);
+	EXPECT_EQ(0, memcmp(&wanted, result, sizeof(wanted)))
+		TH_LOG("read GPA=%#llx count=%u: data, tail, or request fields differ",
+		       (unsigned long long)original->base_gpa, original->byte_count);
+}
+
 static inline void mshv_test_log_exit(struct __test_metadata *_metadata,
 				      const struct mshv_run_vp *exit)
 {
