@@ -1113,6 +1113,262 @@ TEST_F_TIMEOUT(mshv_cpuid, cpuid_uses_vp_xfem, 20)
 	}
 }
 
+#define MSHV_TEST_CPUID_BRAND	0x80000002U
+
+/*
+ * With an isolated x86 VP exposing the brand-string leaf, a full-mask
+ * registration must replace all four CPUID registers through both the
+ * query ioctl and guest execution, preserving leaf zero and the request.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, register_cpuid_values, 20)
+{
+	struct mshv_test_cpuid_override override = {
+		.function = MSHV_TEST_CPUID_BRAND,
+		.always_override = 1,
+		.eax_mask = UINT32_MAX,
+		.ebx_mask = UINT32_MAX,
+		.ecx_mask = UINT32_MAX,
+		.edx_mask = UINT32_MAX,
+	};
+	struct mshv_register_intercept_result request = {
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_CPUID,
+	}, original;
+	struct mshv_test_cpuid_control expected[2];
+	size_t i;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0x80000000, 0);
+	if (self->control->eax < MSHV_TEST_CPUID_BRAND)
+		SKIP(return, "guest brand-string leaf is unavailable");
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0, 0);
+	expected[1] = *self->control;
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, MSHV_TEST_CPUID_BRAND, 0);
+	expected[0] = *self->control;
+	override.eax = expected[0].eax = ~expected[0].eax;
+	override.ebx = expected[0].ebx = ~expected[0].ebx;
+	override.ecx = expected[0].ecx = ~expected[0].ecx;
+	override.edx = expected[0].edx = ~expected[0].edx;
+	memcpy(request.parameters, &override, sizeof(override));
+	original = request;
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_VP_REGISTER_INTERCEPT_RESULT, &request))
+		TH_LOG("registering full CPUID override: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
+	for (i = 0; i < ARRAY_SIZE(expected); i++) {
+		struct mshv_get_vp_cpuid_values args = { .function = expected[i].function };
+		const struct mshv_get_vp_cpuid_values input = args;
+
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+		cpuid_expect_result(_metadata, &input, &args, &expected[i]);
+		cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected[i]);
+	}
+}
+
+/*
+ * With a supported brand-string leaf, distinct full, zero and partial
+ * masks must flip only selected baseline bits. Both query paths must
+ * return the calculated values, and registration must not alter its input.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, register_cpuid_masks, 20)
+{
+	struct mshv_test_cpuid_override override = {
+		.function = MSHV_TEST_CPUID_BRAND,
+		.always_override = 1,
+		.eax_mask = UINT32_MAX,
+		.ebx_mask = 0,
+		.ecx_mask = 0x55555555,
+		.edx_mask = 0xaaaaaaaa,
+	};
+	struct mshv_register_intercept_result request = {
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_CPUID,
+	}, original;
+	struct mshv_get_vp_cpuid_values args = { .function = MSHV_TEST_CPUID_BRAND };
+	const struct mshv_get_vp_cpuid_values input = args;
+	struct mshv_test_cpuid_control baseline, expected;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0x80000000, 0);
+	if (self->control->eax < MSHV_TEST_CPUID_BRAND)
+		SKIP(return, "guest brand-string leaf is unavailable");
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, MSHV_TEST_CPUID_BRAND, 0);
+	baseline = *self->control;
+	override.eax = ~baseline.eax;
+	override.ebx = ~baseline.ebx;
+	override.ecx = ~baseline.ecx;
+	override.edx = ~baseline.edx;
+	/* Include a set and a clear baseline bit in each partial mask, if present. */
+	override.ecx_mask |= (baseline.ecx & -baseline.ecx) |
+			     (~baseline.ecx & -~baseline.ecx);
+	override.edx_mask |= (baseline.edx & -baseline.edx) |
+			     (~baseline.edx & -~baseline.edx);
+	expected = baseline;
+	expected.eax = (baseline.eax & ~override.eax_mask) | (override.eax & override.eax_mask);
+	expected.ebx = (baseline.ebx & ~override.ebx_mask) | (override.ebx & override.ebx_mask);
+	expected.ecx = (baseline.ecx & ~override.ecx_mask) | (override.ecx & override.ecx_mask);
+	expected.edx = (baseline.edx & ~override.edx_mask) | (override.edx & override.edx_mask);
+	memcpy(request.parameters, &override, sizeof(override));
+	original = request;
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_VP_REGISTER_INTERCEPT_RESULT, &request))
+		TH_LOG("registering masked CPUID override: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+	cpuid_expect_result(_metadata, &input, &args, &expected);
+	cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected);
+}
+
+/*
+ * Discover a supported subleaf pair in leaf seven or the cache leaf four.
+ * A baseline-derived, subleaf-specific override must affect only the target,
+ * preserving the reference and unmasked bits through both query paths.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, register_cpuid_subleaf, 20)
+{
+	const unsigned int order[] = { 0, 1, 0, 1 };
+	struct mshv_test_cpuid_override override = {
+		.subleaf_specific = 1,
+		.always_override = 1,
+	};
+	struct mshv_register_intercept_result request = {
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_CPUID,
+	}, original;
+	struct mshv_test_cpuid_target pair;
+	struct mshv_test_cpuid_control expected[2];
+	size_t i;
+
+	if (!cpuid_find_subleaf_pair(_metadata, self->vp_fd, self->control, &pair))
+		SKIP(return, "no supported CPUID subleaf pair in leaves seven or four");
+	expected[0] = pair.reference;
+	expected[1] = pair.target;
+	override.function = pair.target.function;
+	override.index = pair.target.index;
+	if (override.function == 7) {
+		override.eax_mask = 1;
+		override.eax = expected[1].eax = pair.target.eax ^ override.eax_mask;
+	} else {
+		/* Change cache information without touching the EAX cache-type field. */
+		override.ebx_mask = 1;
+		override.ebx = expected[1].ebx = pair.target.ebx ^ override.ebx_mask;
+	}
+	TH_LOG("CPUID override leaf=%#x reference=%#x target=%#x register=%s mask=%#x",
+	       override.function, pair.reference.index, override.index,
+	       override.function == 7 ? "EAX" : "EBX",
+	       override.function == 7 ? override.eax_mask : override.ebx_mask);
+	memcpy(request.parameters, &override, sizeof(override));
+	original = request;
+	/* Register the subleaf-specific CPUID override with the hypervisor */
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_VP_REGISTER_INTERCEPT_RESULT, &request))
+		TH_LOG("registering subleaf-specific CPUID override: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
+	for (i = 0; i < ARRAY_SIZE(order); i++) {
+		const struct mshv_test_cpuid_control *wanted = &expected[order[i]];
+		struct mshv_get_vp_cpuid_values args = {
+			.function = wanted->function,
+			.index = wanted->index,
+		};
+		const struct mshv_get_vp_cpuid_values input = args;
+
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+		cpuid_expect_result(_metadata, &input, &args, wanted);
+		cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, wanted);
+	}
+}
+
+/*
+ * With a supported brand-string leaf, inaccessible and partially readable
+ * registration requests must return EFAULT without changing readable input
+ * bytes or CPUID results. A subsequent complete request must take effect.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, register_intercept_input_faults, 20)
+{
+	struct mshv_test_cpuid_override override = {
+		.function = MSHV_TEST_CPUID_BRAND,
+		.always_override = 1,
+		.eax_mask = UINT32_MAX,
+		.ebx_mask = UINT32_MAX,
+		.ecx_mask = UINT32_MAX,
+		.edx_mask = UINT32_MAX,
+	};
+	struct mshv_register_intercept_result request = {
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_CPUID,
+	}, original;
+	struct mshv_get_vp_cpuid_values args = { .function = MSHV_TEST_CPUID_BRAND };
+	const struct mshv_get_vp_cpuid_values input = args;
+	const size_t readable = sizeof(request) - 1;
+	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - readable;
+	void *bad[] = { NULL, self->scratch + MSHV_HV_PAGE_SIZE, partial };
+	struct mshv_test_cpuid_control baseline, expected;
+	size_t i;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0x80000000, 0);
+	if (self->control->eax < MSHV_TEST_CPUID_BRAND)
+		SKIP(return, "guest brand-string leaf is unavailable");
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, MSHV_TEST_CPUID_BRAND, 0);
+	baseline = *self->control;
+	expected = baseline;
+	override.eax = expected.eax = ~baseline.eax;
+	override.ebx = expected.ebx = ~baseline.ebx;
+	override.ecx = expected.ecx = ~baseline.ecx;
+	override.edx = expected.edx = ~baseline.edx;
+	memcpy(request.parameters, &override, sizeof(override));
+	original = request;
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		memcpy(partial, &original, readable);
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_VP_REGISTER_INTERCEPT_RESULT,
+				   bad[i], EFAULT);
+		EXPECT_EQ(0, memcmp(partial, &original, readable));
+		args = input;
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+		cpuid_expect_result(_metadata, &input, &args, &baseline);
+		cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &baseline);
+	}
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_VP_REGISTER_INTERCEPT_RESULT, &request))
+		TH_LOG("registering CPUID override after input faults: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
+	args = input;
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+	cpuid_expect_result(_metadata, &input, &args, &expected);
+	cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected);
+}
+
+/*
+ * With a valid brand-string override on a readable but host-read-only page,
+ * registration must succeed without modifying the request. Both query paths
+ * must observe the override: this ioctl has no userspace copyback.
+ */
+TEST_F_TIMEOUT(mshv_cpuid, register_intercept_readonly_input, 20)
+{
+	struct mshv_test_cpuid_override override = {
+		.function = MSHV_TEST_CPUID_BRAND,
+		.always_override = 1,
+		.eax_mask = UINT32_MAX,
+		.ebx_mask = UINT32_MAX,
+		.ecx_mask = UINT32_MAX,
+		.edx_mask = UINT32_MAX,
+	};
+	struct mshv_register_intercept_result request = {
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_CPUID,
+	};
+	struct mshv_get_vp_cpuid_values args = { .function = MSHV_TEST_CPUID_BRAND };
+	const struct mshv_get_vp_cpuid_values input = args;
+	struct mshv_test_cpuid_control expected;
+
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, 0x80000000, 0);
+	if (self->control->eax < MSHV_TEST_CPUID_BRAND)
+		SKIP(return, "guest brand-string leaf is unavailable");
+	cpuid_run_guest(_metadata, self->vp_fd, self->control, MSHV_TEST_CPUID_BRAND, 0);
+	expected = *self->control;
+	override.eax = expected.eax = ~expected.eax;
+	override.ebx = expected.ebx = ~expected.ebx;
+	override.ecx = expected.ecx = ~expected.ecx;
+	override.edx = expected.edx = ~expected.edx;
+	memcpy(request.parameters, &override, sizeof(override));
+	memcpy(self->scratch, &request, sizeof(request));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_VP_REGISTER_INTERCEPT_RESULT, self->scratch))
+		TH_LOG("registering CPUID override from read-only input: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&request, self->scratch, sizeof(request)));
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_GET_VP_CPUID_VALUES, &args));
+	cpuid_expect_result(_metadata, &input, &args, &expected);
+	cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected);
+}
+
 static const unsigned int mshv_gpa_lengths[] = { 1, 2, 4, 8, 16 };
 
 FIXTURE(mshv_gpa) {

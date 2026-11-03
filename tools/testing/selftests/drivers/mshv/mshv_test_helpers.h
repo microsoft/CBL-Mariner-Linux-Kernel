@@ -352,6 +352,48 @@ static inline void cpuid_run_guest(struct __test_metadata *_metadata, int vp_fd,
 	ASSERT_EQ(index, control->index);
 }
 
+struct mshv_test_cpuid_target {
+	struct mshv_test_cpuid_control reference;
+	struct mshv_test_cpuid_control target;
+};
+
+static inline bool cpuid_find_subleaf_pair(struct __test_metadata *_metadata,
+					   int vp_fd,
+					   struct mshv_test_cpuid_control *control,
+					   struct mshv_test_cpuid_target *pair)
+{
+	const __u32 candidates[] = { 7, 4 };
+	__u32 max_basic;
+	size_t i;
+
+	cpuid_run_guest(_metadata, vp_fd, control, 0, 0);
+	max_basic = control->eax;
+	TH_LOG("guest CPUID(0,0): eax=%#x ebx=%#x ecx=%#x edx=%#x",
+	       control->eax, control->ebx, control->ecx, control->edx);
+	for (i = 0; i < ARRAY_SIZE(candidates); i++) {
+		__u32 function = candidates[i];
+
+		if (max_basic < function)
+			continue;
+		cpuid_run_guest(_metadata, vp_fd, control, function, 0);
+		TH_LOG("guest CPUID(%#x,0): eax=%#x ebx=%#x ecx=%#x edx=%#x",
+		       function, control->eax, control->ebx, control->ecx, control->edx);
+		/* Leaf seven advertises a maximum; leaf four terminates at cache type zero. */
+		if ((function == 7 && control->eax < 1) ||
+		    (function == 4 && !(control->eax & 0x1f)))
+			continue;
+		pair->reference = *control;
+		cpuid_run_guest(_metadata, vp_fd, control, function, 1);
+		TH_LOG("guest CPUID(%#x,1): eax=%#x ebx=%#x ecx=%#x edx=%#x",
+		       function, control->eax, control->ebx, control->ecx, control->edx);
+		if (function == 4 && !(control->eax & 0x1f))
+			continue;
+		pair->target = *control;
+		return true;
+	}
+	return false;
+}
+
 static inline void cpuid_expect_result(struct __test_metadata *_metadata,
 				       const struct mshv_get_vp_cpuid_values *original,
 				       const struct mshv_get_vp_cpuid_values *result,
@@ -369,6 +411,22 @@ static inline void cpuid_expect_result(struct __test_metadata *_metadata,
 	EXPECT_EQ(original->index, result->index);
 	EXPECT_EQ(original->xfem, result->xfem);
 	EXPECT_EQ(original->xss, result->xss);
+}
+
+static inline void cpuid_expect_guest_result(struct __test_metadata *_metadata,
+					     int vp_fd,
+					     struct mshv_test_cpuid_control *control,
+					     const struct mshv_test_cpuid_control *expected)
+{
+	cpuid_run_guest(_metadata, vp_fd, control, expected->function, expected->index);
+	EXPECT_EQ(expected->eax, control->eax)
+		TH_LOG("guest CPUID leaf=%#x index=%#x EAX", expected->function, expected->index);
+	EXPECT_EQ(expected->ebx, control->ebx)
+		TH_LOG("guest CPUID leaf=%#x index=%#x EBX", expected->function, expected->index);
+	EXPECT_EQ(expected->ecx, control->ecx)
+		TH_LOG("guest CPUID leaf=%#x index=%#x ECX", expected->function, expected->index);
+	EXPECT_EQ(expected->edx, control->edx)
+		TH_LOG("guest CPUID leaf=%#x index=%#x EDX", expected->function, expected->index);
 }
 
 static inline void mshv_test_expect_loop_started(struct __test_metadata *_metadata,

@@ -5,6 +5,40 @@
 #include "mshv_helpers.h"
 
 #if defined(__x86_64__)
+/* Wire layout from include/hyperv/hvhdk.h; intercept type from hvgdk_mini.h. */
+#define MSHV_TEST_INTERCEPT_TYPE_CPUID	2
+
+struct mshv_test_cpuid_override {
+	__u32 function;
+	__u32 index;
+	__u8 subleaf_specific;
+	__u8 always_override;
+	__u16 padding;
+	__u32 eax, eax_mask;
+	__u32 ebx, ebx_mask;
+	__u32 ecx, ecx_mask;
+	__u32 edx, edx_mask;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct mshv_test_cpuid_override) == 44, "CPUID override ABI");
+_Static_assert(offsetof(struct mshv_test_cpuid_override, index) == 4,
+	       "CPUID override index offset");
+_Static_assert(offsetof(struct mshv_test_cpuid_override, subleaf_specific) == 8,
+	       "CPUID override subleaf flag offset");
+_Static_assert(offsetof(struct mshv_test_cpuid_override, always_override) == 9,
+	       "CPUID override always flag offset");
+_Static_assert(offsetof(struct mshv_test_cpuid_override, eax) == 12,
+	       "CPUID override EAX offset");
+_Static_assert(offsetof(struct mshv_test_cpuid_override, ebx) == 20,
+	       "CPUID override EBX offset");
+_Static_assert(offsetof(struct mshv_test_cpuid_override, ecx) == 28,
+	       "CPUID override ECX offset");
+_Static_assert(offsetof(struct mshv_test_cpuid_override, edx) == 36,
+	       "CPUID override EDX offset");
+_Static_assert(sizeof(struct mshv_test_cpuid_override) <=
+	       sizeof(((struct mshv_register_intercept_result *)0)->parameters),
+	       "CPUID override fits registration request");
+
 /* mshv.h only forward-declares this enum; mirror include/hyperv/hvhdk.h. */
 enum hv_translate_gva_result_code {
 	HV_TRANSLATE_GVA_SUCCESS = 0,
