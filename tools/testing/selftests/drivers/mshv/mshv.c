@@ -98,16 +98,8 @@ FIXTURE_SETUP(mshv)
 {
 	self->fd = -1;
 
-	if (geteuid())
-		SKIP(return, "MSHV tests require root");
-
-	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
-	if (self->fd < 0 &&
-	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
-		SKIP(return, "%s is unavailable", MSHV_PATH);
-
-	ASSERT_GE(self->fd, 0)
-		TH_LOG("open(%s) failed: %s", MSHV_PATH, strerror(errno));
+	if (!mshv_test_open_device(_metadata, &self->fd, false))
+		return;
 }
 
 FIXTURE_TEARDOWN(mshv)
@@ -204,13 +196,14 @@ TEST_F(mshv, guest_memfd_mmap_and_punch)
 	ASSERT_NE(MAP_FAILED, mem);
 	for (i = 0; i < size; i++)
 		ASSERT_EQ(0, mem[i]);
-	memset(mem, 0x5a, size);
+	memset(mem, MSHV_TEST_POISON_BYTE_ALT, size);
 	region.guest_memfd = fd;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	ASSERT_EQ(0, fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
 			       MSHV_HV_PAGE_SIZE, MSHV_HV_PAGE_SIZE));
 	for (i = 0; i < size; i++)
-		ASSERT_EQ(i / MSHV_HV_PAGE_SIZE == 1 ? 0 : 0x5a, mem[i]);
+		ASSERT_EQ(i / MSHV_HV_PAGE_SIZE == 1 ? 0 : MSHV_TEST_POISON_BYTE_ALT,
+			  mem[i]);
 	region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	EXPECT_EQ(0, munmap(mem, size));
@@ -828,15 +821,8 @@ FIXTURE_SETUP(mshv_cpuid)
 	self->vm.code = MAP_FAILED;
 	self->memory.addr = MAP_FAILED;
 	self->scratch = MAP_FAILED;
-	if (geteuid())
-		SKIP(return, "MSHV tests require root");
-	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
-		SKIP(return, "CPUID tests require 4 KiB host pages");
-	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
-	if (self->fd < 0 &&
-	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
-		SKIP(return, "%s is unavailable", MSHV_PATH);
-	ASSERT_GE(self->fd, 0);
+	if (!mshv_test_open_device(_metadata, &self->fd, true))
+		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
 	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
 	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
@@ -886,7 +872,7 @@ FIXTURE_TEARDOWN(mshv_cpuid)
 TEST_F_TIMEOUT(mshv_cpuid, cpuid_basic_leaves, 20)
 {
 	const __u32 leaves[] = { 0, 1, 0x80000000, 0x80000001 };
-	const __u32 sentinels[] = { 0xa5a5a5a5, 0x5a5a5a5a };
+	const __u32 sentinels[] = { MSHV_TEST_POISON_U32, MSHV_TEST_POISON_U32_ALT };
 	struct mshv_test_cpuid_control expected;
 	__u32 max_basic, max_extended;
 	size_t i, j;
@@ -970,10 +956,10 @@ TEST_F_TIMEOUT(mshv_cpuid, cpuid_subleaf_selection, 20)
 			.args = {
 				.function = function,
 				.index = indices[i],
-				.eax = 0xa5a5a5a5,
-				.ebx = 0xa5a5a5a5,
-				.ecx = 0xa5a5a5a5,
-				.edx = 0xa5a5a5a5,
+				.eax = MSHV_TEST_POISON_U32,
+				.ebx = MSHV_TEST_POISON_U32,
+				.ecx = MSHV_TEST_POISON_U32,
+				.edx = MSHV_TEST_POISON_U32,
 			},
 			.after = UINT64_MAX,
 		};
@@ -996,10 +982,10 @@ TEST_F_TIMEOUT(mshv_cpuid, cpuid_subleaf_selection, 20)
 TEST_F_TIMEOUT(mshv_cpuid, cpuid_input_faults, 20)
 {
 	const struct mshv_get_vp_cpuid_values original = {
-		.eax = 0xa5a5a5a5,
-		.ebx = 0xa5a5a5a5,
-		.ecx = 0xa5a5a5a5,
-		.edx = 0xa5a5a5a5,
+		.eax = MSHV_TEST_POISON_U32,
+		.ebx = MSHV_TEST_POISON_U32,
+		.ecx = MSHV_TEST_POISON_U32,
+		.edx = MSHV_TEST_POISON_U32,
 	};
 	const size_t readable = sizeof(original) - 1;
 	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - readable;
@@ -1030,10 +1016,10 @@ TEST_F_TIMEOUT(mshv_cpuid, cpuid_input_faults, 20)
 TEST_F_TIMEOUT(mshv_cpuid, cpuid_readonly_output, 20)
 {
 	const struct mshv_get_vp_cpuid_values original = {
-		.eax = 0xa5a5a5a5,
-		.ebx = 0xa5a5a5a5,
-		.ecx = 0xa5a5a5a5,
-		.edx = 0xa5a5a5a5,
+		.eax = MSHV_TEST_POISON_U32,
+		.ebx = MSHV_TEST_POISON_U32,
+		.ecx = MSHV_TEST_POISON_U32,
+		.edx = MSHV_TEST_POISON_U32,
 	};
 	struct mshv_get_vp_cpuid_values args = original;
 	struct mshv_test_cpuid_control expected;
@@ -1091,10 +1077,10 @@ TEST_F_TIMEOUT(mshv_cpuid, cpuid_uses_vp_xfem, 20)
 			.args = {
 				.function = 0xd,
 				.xfem = masks[i],
-				.eax = 0xa5a5a5a5,
-				.ebx = 0xa5a5a5a5,
-				.ecx = 0xa5a5a5a5,
-				.edx = 0xa5a5a5a5,
+				.eax = MSHV_TEST_POISON_U32,
+				.ebx = MSHV_TEST_POISON_U32,
+				.ecx = MSHV_TEST_POISON_U32,
+				.edx = MSHV_TEST_POISON_U32,
 			},
 			.after = UINT64_MAX,
 		};
@@ -1369,6 +1355,270 @@ TEST_F_TIMEOUT(mshv_cpuid, register_intercept_readonly_input, 20)
 	cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected);
 }
 
+#define MSHV_TEST_MSR_WRITE_VALUE		0x0123456789abcdefULL
+#define MSHV_TEST_MSR_WRITE_VALUE_ALT	0xfedcba9876543210ULL
+
+FIXTURE(mshv_msr) {
+	int fd;
+	int vp_fd;
+	__u32 vp_index;
+	__u32 msr_index;
+	struct mshv_test_vm vm;
+	struct mshv_test_memory memory;
+	struct mshv_test_msr_control *control;
+};
+
+FIXTURE_SETUP(mshv_msr)
+{
+	const struct mshv_test_program program = {
+		.start = mshv_guest_msr_start,
+		.size = mshv_guest_msr_end - mshv_guest_msr_start,
+	};
+	/* Candidates only: require both default policies to behave as documented. */
+	const __u32 candidates[] = { 0xdeadbeefU, 0x7fffffffU, 0xffffffffU };
+	const struct {
+		__u32 action;
+		bool write;
+		bool fault;
+	} probes[] = {
+		{ MSHV_TEST_MSR_FAULT, false, true },
+		{ MSHV_TEST_MSR_READ_ZERO, false, false },
+		{ MSHV_TEST_MSR_FAULT, true, true },
+		{ MSHV_TEST_MSR_READ_ZERO, true, false },
+	};
+	size_t i, j;
+	int ret;
+	bool fault;
+
+	self->fd = -1;
+	self->vp_fd = -1;
+	self->vp_index = 0;
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	self->memory.addr = MAP_FAILED;
+	if (!mshv_test_open_device(_metadata, &self->fd, true))
+		return;
+	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
+	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
+	ret = mshv_test_vm_install_exception_intercept(&self->vm, MSHV_TEST_EXCEPTION_GP);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "general-protection exception interception is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("installing #GP intercept: %s", strerror(errno));
+	if (!msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_FAULT) ||
+	    !msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_READ_ZERO))
+		SKIP(return, "unimplemented-MSR default policies are unavailable");
+	self->memory.region = (struct mshv_user_mem_region) {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_CONTROL_GPA / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	ASSERT_EQ(0, mshv_test_memory_map(self->vm.partition_fd, &self->memory, true));
+	self->control = self->memory.addr;
+	for (i = 0; i < ARRAY_SIZE(candidates); i++) {
+		for (j = 0; j < ARRAY_SIZE(probes); j++) {
+			ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, probes[j].action));
+			/* Never resume a faulted probe VP or register policies during discovery. */
+			msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
+			fault = msr_run_guest(_metadata, self->vp_fd, self->vp_index,
+					     self->control, candidates[i], probes[j].write,
+					     MSHV_TEST_MSR_WRITE_VALUE);
+			if (fault != probes[j].fault)
+				break;
+			if (!fault && probes[j].write) {
+				fault = msr_run_guest(_metadata, self->vp_fd, self->vp_index,
+						     self->control, candidates[i], false, 0);
+				if (fault)
+					break;
+			}
+			if (!fault && (self->control->result_low || self->control->result_high))
+				break;
+		}
+		if (j == ARRAY_SIZE(probes)) {
+			self->msr_index = candidates[i];
+			TH_LOG("selected unimplemented MSR=%#x", self->msr_index);
+			return;
+		}
+		TH_LOG("MSR=%#x does not satisfy baseline probe %zu", candidates[i], j);
+	}
+	SKIP(return, "no candidate MSR follows both unimplemented-MSR default policies");
+}
+
+FIXTURE_TEARDOWN(mshv_msr)
+{
+	_metadata->trigger = 0;
+	if (self->vp_fd >= 0)
+		EXPECT_EQ(0, close(self->vp_fd));
+	if (self->memory.registered) {
+		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->memory.region));
+	}
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
+	if (self->memory.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * With a qualified unimplemented MSR and a faulting partition default,
+ * partition-wide read-zero registration through MSHV_ROOT_HVCALL must make
+ * RDMSR complete with both halves zero, without modifying the input payload.
+ */
+TEST_F_TIMEOUT(mshv_msr, register_msr_read_zero, 20)
+{
+	struct mshv_test_register_intercept_input input = {
+		.vp_index = MSHV_TEST_ANY_VP,
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
+		.parameters.msr = {
+			.msr_index = self->msr_index,
+			.access_type = 1U << MSHV_TEST_ACCESS_READ,
+			.action = MSHV_TEST_MSR_READ_ZERO,
+		},
+	}, original;
+	struct mshv_root_hvcall request = {
+		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
+		.in_sz = sizeof(input),
+		.in_ptr = (uintptr_t)&input,
+	};
+
+	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_FAULT));
+	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
+	original = input;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ROOT_HVCALL, &request))
+		TH_LOG("registering read-zero for MSR=%#x: %s (Hyper-V status=%#x)",
+		       self->msr_index, strerror(errno), request.status);
+	ASSERT_EQ(0, request.status);
+	EXPECT_EQ(0, memcmp(&original, &input, sizeof(input)));
+	msr_expect_read_zero(_metadata, self->vp_fd, self->vp_index,
+			     self->control, self->msr_index);
+}
+
+/*
+ * With a qualified unimplemented MSR and a faulting partition default,
+ * partition-wide ignore-write/read-zero registration through MSHV_ROOT_HVCALL
+ * must let two distinct nonzero writes complete while subsequent reads remain
+ * zero. The input payload stays unchanged.
+ */
+TEST_F_TIMEOUT(mshv_msr, register_msr_ignore_write, 20)
+{
+	const __u64 values[] = { MSHV_TEST_MSR_WRITE_VALUE, MSHV_TEST_MSR_WRITE_VALUE_ALT };
+	struct mshv_test_register_intercept_input input = {
+		.vp_index = MSHV_TEST_ANY_VP,
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
+		.parameters.msr = {
+			.msr_index = self->msr_index,
+			.access_type = (1U << MSHV_TEST_ACCESS_READ) |
+				       (1U << MSHV_TEST_ACCESS_WRITE),
+			.action = MSHV_TEST_MSR_READ_ZERO,
+		},
+	}, original;
+	struct mshv_root_hvcall request = {
+		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
+		.in_sz = sizeof(input),
+		.in_ptr = (uintptr_t)&input,
+	};
+	size_t i;
+
+	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_FAULT));
+	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
+	original = input;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ROOT_HVCALL, &request))
+		TH_LOG("registering ignored writes for MSR=%#x: %s (Hyper-V status=%#x)",
+		       self->msr_index, strerror(errno), request.status);
+	ASSERT_EQ(0, request.status);
+	EXPECT_EQ(0, memcmp(&original, &input, sizeof(input)));
+	for (i = 0; i < ARRAY_SIZE(values); i++) {
+		ASSERT_FALSE(msr_run_guest(_metadata, self->vp_fd, self->vp_index,
+					  self->control, self->msr_index, true, values[i]));
+		msr_expect_read_zero(_metadata, self->vp_fd, self->vp_index,
+				     self->control, self->msr_index);
+	}
+}
+
+/*
+ * With a qualified unimplemented MSR and a read-zero partition default,
+ * establish a successful RDMSR baseline on a fresh VP. Partition-wide fault
+ * registration through MSHV_ROOT_HVCALL must then cause #GP at RDMSR, with no
+ * completion or input-payload modification.
+ */
+TEST_F_TIMEOUT(mshv_msr, register_msr_fault_read, 20)
+{
+	struct mshv_test_register_intercept_input input = {
+		.vp_index = MSHV_TEST_ANY_VP,
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
+		.parameters.msr = {
+			.msr_index = self->msr_index,
+			.access_type = 1U << MSHV_TEST_ACCESS_READ,
+			.action = MSHV_TEST_MSR_FAULT,
+		},
+	}, original;
+	struct mshv_root_hvcall request = {
+		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
+		.in_sz = sizeof(input),
+		.in_ptr = (uintptr_t)&input,
+	};
+
+	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_READ_ZERO));
+	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
+	msr_expect_read_zero(_metadata, self->vp_fd, self->vp_index,
+			     self->control, self->msr_index);
+	original = input;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ROOT_HVCALL, &request))
+		TH_LOG("registering read fault for MSR=%#x: %s (Hyper-V status=%#x)",
+		       self->msr_index, strerror(errno), request.status);
+	ASSERT_EQ(0, request.status);
+	EXPECT_EQ(0, memcmp(&original, &input, sizeof(input)));
+	ASSERT_TRUE(msr_run_guest(_metadata, self->vp_fd, self->vp_index,
+				 self->control, self->msr_index, false, 0));
+}
+
+/*
+ * With a qualified unimplemented MSR and an ignore-write partition default,
+ * establish a successful WRMSR baseline on a fresh VP. Partition-wide fault
+ * registration through MSHV_ROOT_HVCALL must then cause #GP at WRMSR, with no
+ * completion or input-payload modification.
+ */
+TEST_F_TIMEOUT(mshv_msr, register_msr_fault_write, 20)
+{
+	const __u64 value = MSHV_TEST_MSR_WRITE_VALUE;
+	struct mshv_test_register_intercept_input input = {
+		.vp_index = MSHV_TEST_ANY_VP,
+		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
+		.parameters.msr = {
+			.msr_index = self->msr_index,
+			.access_type = 1U << MSHV_TEST_ACCESS_WRITE,
+			.action = MSHV_TEST_MSR_FAULT,
+		},
+	}, original;
+	struct mshv_root_hvcall request = {
+		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
+		.in_sz = sizeof(input),
+		.in_ptr = (uintptr_t)&input,
+	};
+
+	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_READ_ZERO));
+	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
+	/* Attempt a WRMSR with the ignore-write default action. */
+	ASSERT_FALSE(msr_run_guest(_metadata, self->vp_fd, self->vp_index,
+				  self->control, self->msr_index, true, value));
+	/* Expect the MSR to still read as zero after the ignored WRMSR. */
+	msr_expect_read_zero(_metadata, self->vp_fd, self->vp_index,
+			     self->control, self->msr_index);
+
+	/* Register a write fault for the MSR. */
+	original = input;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ROOT_HVCALL, &request))
+		TH_LOG("registering write fault for MSR=%#x: %s (Hyper-V status=%#x)",
+		       self->msr_index, strerror(errno), request.status);
+	ASSERT_EQ(0, request.status);
+	EXPECT_EQ(0, memcmp(&original, &input, sizeof(input)));
+	ASSERT_TRUE(msr_run_guest(_metadata, self->vp_fd, self->vp_index,
+				 self->control, self->msr_index, true, value));
+}
+
 static const unsigned int mshv_gpa_lengths[] = { 1, 2, 4, 8, 16 };
 
 FIXTURE(mshv_gpa) {
@@ -1390,15 +1640,8 @@ FIXTURE_SETUP(mshv_gpa)
 	self->vm.code = MAP_FAILED;
 	self->memory.addr = MAP_FAILED;
 	self->scratch = MAP_FAILED;
-	if (geteuid())
-		SKIP(return, "MSHV tests require root");
-	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
-		SKIP(return, "GPA access tests require 4 KiB host pages");
-	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
-	if (self->fd < 0 &&
-	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
-		SKIP(return, "%s is unavailable", MSHV_PATH);
-	ASSERT_GE(self->fd, 0);
+	if (!mshv_test_open_device(_metadata, &self->fd, true))
+		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
 	self->memory.region = (struct mshv_user_mem_region) {
 		.size = MSHV_HV_PAGE_SIZE,
@@ -1463,7 +1706,7 @@ TEST_F_TIMEOUT(mshv_gpa, read_gpa_contents, 20)
 			struct mshv_read_write_gpa original;
 
 			/* Initialize the data buffer with a known pattern */
-			memset(args.data, 0xa5, sizeof(args.data));
+			memset(args.data, MSHV_TEST_POISON_BYTE, sizeof(args.data));
 			original = args;
 			ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_READ_GPA, &args))
 				TH_LOG("read offset=%u count=%u: %s", offsets[j],
@@ -1498,7 +1741,7 @@ TEST_F_TIMEOUT(mshv_gpa, write_gpa_contents, 20)
 			};
 			struct mshv_read_write_gpa original;
 
-			memset(args.data, 0xa5, sizeof(args.data));
+			memset(args.data, MSHV_TEST_POISON_BYTE, sizeof(args.data));
 			for (k = 0; k < args.byte_count; k++)
 				args.data[k] = expected[offsets[j] + k] ^ 0xff;
 			original = args;
@@ -1508,7 +1751,7 @@ TEST_F_TIMEOUT(mshv_gpa, write_gpa_contents, 20)
 			EXPECT_EQ(0, memcmp(&original, &args, sizeof(args)));
 			memcpy(expected + offsets[j], original.data, original.byte_count);
 			EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
-			memset(args.data, 0xa5, sizeof(args.data));
+			memset(args.data, MSHV_TEST_POISON_BYTE, sizeof(args.data));
 			original = args;
 			ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_READ_GPA, &args));
 			gpa_expect_read(_metadata, &original, &args, expected + offsets[j]);
@@ -1577,7 +1820,7 @@ TEST_F_TIMEOUT(mshv_gpa, read_gpa_readonly_output, 20)
 	__u8 expected[MSHV_HV_PAGE_SIZE];
 
 	memcpy(expected, self->memory.addr, sizeof(expected));
-	memset(args.data, 0xa5, sizeof(args.data));
+	memset(args.data, MSHV_TEST_POISON_BYTE, sizeof(args.data));
 	memcpy(self->scratch, &args, sizeof(args));
 	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
 	expect_ioctl_errno(_metadata, self->vp_fd, MSHV_READ_GPA, self->scratch, EFAULT);
@@ -1614,7 +1857,7 @@ TEST_F_TIMEOUT(mshv_gpa, write_gpa_readonly_output, 20)
 	memcpy(expected + 64, args.data, args.byte_count);
 	EXPECT_EQ(0, memcmp(expected, self->memory.addr, sizeof(expected)));
 	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE));
-	memset(args.data, 0xa5, sizeof(args.data));
+	memset(args.data, MSHV_TEST_POISON_BYTE, sizeof(args.data));
 	memcpy(self->scratch, &args, sizeof(args));
 	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_READ_GPA, self->scratch));
 	gpa_expect_read(_metadata, &args, (void *)self->scratch, expected + 64);
@@ -1647,15 +1890,8 @@ FIXTURE_SETUP(mshv_translate)
 	self->vp_fd = -1;
 	self->memory.addr = MAP_FAILED;
 	self->scratch = MAP_FAILED;
-	if (geteuid())
-		SKIP(return, "MSHV tests require root");
-	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
-		SKIP(return, "translation tests require 4 KiB host pages");
-	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
-	if (self->fd < 0 &&
-	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
-		SKIP(return, "%s is unavailable", MSHV_PATH);
-	ASSERT_GE(self->fd, 0);
+	if (!mshv_test_open_device(_metadata, &self->fd, true))
+		return;
 	/* Match the LAPIC-enabled partitions used by the shared VP setup. */
 	self->partition_fd = create_initialized_partition(self->fd,
 						1ULL << MSHV_PT_BIT_LAPIC);
@@ -1946,15 +2182,8 @@ FIXTURE_SETUP(mshv_scrub)
 		self->vp[i].fd = -1;
 		self->vp[i].control = MAP_FAILED;
 	}
-	if (geteuid())
-		SKIP(return, "MSHV tests require root");
-	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
-		SKIP(return, "real-mode guests require 4 KiB host pages");
-	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
-	if (self->fd < 0 &&
-	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
-		SKIP(return, "%s is unavailable", MSHV_PATH);
-	ASSERT_GE(self->fd, 0);
+	if (!mshv_test_open_device(_metadata, &self->fd, true))
+		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd))
 		TH_LOG("initializing scrub partition: %s", strerror(errno));
 }
@@ -3510,9 +3739,9 @@ TEST_F(mshv, gpap_access_bitmap_buffer_bounds)
 		__u8 bitmap[2];
 		__u8 after;
 	} output = {
-		.before = 0xa5,
+		.before = MSHV_TEST_POISON_BYTE,
 		.bitmap = { 0, 0 },
-		.after = 0x5a,
+		.after = MSHV_TEST_POISON_BYTE_ALT,
 	};
 	struct mshv_test_memory memory = {
 		.region = {
@@ -3546,8 +3775,8 @@ TEST_F(mshv, gpap_access_bitmap_buffer_bounds)
 
 	args.bitmap_ptr = (uintptr_t)output.bitmap;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
-	EXPECT_EQ((__u8)0xa5, output.before);
-	EXPECT_EQ((__u8)0x5a, output.after);
+	EXPECT_EQ((__u8)MSHV_TEST_POISON_BYTE, output.before);
+	EXPECT_EQ((__u8)MSHV_TEST_POISON_BYTE_ALT, output.after);
 	EXPECT_EQ((__u8)0xff, output.bitmap[0]);
 	EXPECT_EQ((__u8)0x01, output.bitmap[1]);
 
@@ -3736,13 +3965,8 @@ FIXTURE_SETUP(mshv_range)
 	self->partition_fd = -1;
 	self->memory.addr = MAP_FAILED;
 	self->scratch = MAP_FAILED;
-	if (geteuid())
-		SKIP(return, "MSHV tests require root");
-	self->fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
-	if (self->fd < 0 &&
-	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
-		SKIP(return, "%s is unavailable", MSHV_PATH);
-	ASSERT_GE(self->fd, 0);
+	if (!mshv_test_open_device(_metadata, &self->fd, false))
+		return;
 	self->partition_fd = create_initialized_partition(self->fd, 0);
 	ASSERT_GE(self->partition_fd, 0)
 		TH_LOG("initializing range-query partition: %s", strerror(errno));

@@ -79,6 +79,10 @@ static inline unsigned int mshv_test_hv_repcomp(__u64 status)
 #if defined(__x86_64__)
 #define MSHV_TEST_ACCESS_READ		0
 #define MSHV_TEST_ACCESS_WRITE		1
+#define MSHV_TEST_MSR_FAULT		0
+#define MSHV_TEST_MSR_READ_ZERO		1
+#define MSHV_TEST_EXCEPTION_GP		13
+#define MSHV_TEST_PROPERTY_MSR_ACTION	0x00050017
 
 struct mshv_test_vm {
 	int partition_fd;
@@ -91,6 +95,10 @@ int mshv_test_vm_load_program(struct mshv_test_vm *vm,
 			      const struct mshv_test_program *program,
 			      __u64 code_gpa);
 int mshv_test_vm_install_io_intercept(struct mshv_test_vm *vm);
+int mshv_test_vm_install_exception_intercept(struct mshv_test_vm *vm,
+					     __u16 vector);
+int mshv_test_vm_set_msr_action(struct mshv_test_vm *vm, __u32 action,
+				__u16 *status);
 int mshv_test_vm_destroy(struct mshv_test_vm *vm);
 int64_t mshv_test_now_ms(void);
 #endif

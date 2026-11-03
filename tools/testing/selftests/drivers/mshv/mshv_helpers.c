@@ -105,7 +105,8 @@ int create_guest_memfd(int partition_fd, __u64 size, __u64 flags)
 #define HVCALL_SET_PARTITION_PROPERTY			0x0045
 #define HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING	0x00050005
 
-static int set_gpap_tracking(int partition_fd, __u64 config, __u16 *status)
+static int set_partition_property(int partition_fd, __u32 property,
+				  __u64 value, __u16 *status)
 {
 	struct {
 		__u64 partition_id;
@@ -113,8 +114,8 @@ static int set_gpap_tracking(int partition_fd, __u64 config, __u16 *status)
 		__u32 pad;
 		__u64 property_value;
 	} input = {
-		.property_code = HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING,
-		.property_value = config,
+		.property_code = property,
+		.property_value = value,
 	};
 	struct mshv_root_hvcall hvcall = {
 		.code = HVCALL_SET_PARTITION_PROPERTY,
@@ -132,7 +133,9 @@ static int set_gpap_tracking(int partition_fd, __u64 config, __u16 *status)
 
 int enable_gpap_tracking(int partition_fd, __u16 *status)
 {
-	return set_gpap_tracking(partition_fd, 1, status);
+	return set_partition_property(partition_fd,
+				       HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING,
+				       1, status);
 }
 
 bool gpap_tracking_status_unsupported(__u16 status)
@@ -148,8 +151,9 @@ int enable_gpap_range_tracking(int partition_fd, __u16 *status)
 	 * hv_partition_page_access_tracking_config in hyperv/hvhdk_mini.h:
 	 * enabled = 1, small-page granularity = 0, range_enabled = 1.
 	 */
-	return set_gpap_tracking(partition_fd, (1ULL << 0) | (1ULL << 3),
-				 status);
+	return set_partition_property(partition_fd,
+				       HV_PARTITION_PROPERTY_GPA_PAGE_ACCESS_TRACKING,
+				       (1ULL << 0) | (1ULL << 3), status);
 }
 #endif
 
@@ -191,6 +195,7 @@ bool gpap_tracking_unsupported(int err)
 }
 
 #if defined(__x86_64__)
+/* Initialize a test VM with a single LAPIC and return 0 on success, -1 on failure. */
 int mshv_test_vm_init(struct mshv_test_vm *vm, int mshv_fd)
 {
 	vm->code = MAP_FAILED;
@@ -248,6 +253,25 @@ int mshv_test_vm_install_io_intercept(struct mshv_test_vm *vm)
 	};
 
 	return ioctl(vm->partition_fd, MSHV_INSTALL_INTERCEPT, &intercept);
+}
+
+int mshv_test_vm_install_exception_intercept(struct mshv_test_vm *vm,
+					     __u16 vector)
+{
+	struct mshv_install_intercept intercept = {
+		.access_type_mask = 1U << 2, /* HV_INTERCEPT_ACCESS_EXECUTE */
+		.intercept_type = 3, /* HV_INTERCEPT_TYPE_EXCEPTION */
+		.intercept_parameter = vector,
+	};
+
+	return ioctl(vm->partition_fd, MSHV_INSTALL_INTERCEPT, &intercept);
+}
+
+int mshv_test_vm_set_msr_action(struct mshv_test_vm *vm, __u32 action,
+				__u16 *status)
+{
+	return set_partition_property(vm->partition_fd, MSHV_TEST_PROPERTY_MSR_ACTION,
+				       action, status);
 }
 
 int mshv_test_vm_destroy(struct mshv_test_vm *vm)

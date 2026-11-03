@@ -18,6 +18,12 @@
 #define MSHV_TEST_CPUID_ECX	16
 #define MSHV_TEST_CPUID_EDX	20
 #define MSHV_TEST_CPUID_COMPLETED	24
+#define MSHV_TEST_MSR_INDEX	0
+#define MSHV_TEST_MSR_VALUE_LOW	4
+#define MSHV_TEST_MSR_VALUE_HIGH	8
+#define MSHV_TEST_MSR_RESULT_LOW	12
+#define MSHV_TEST_MSR_RESULT_HIGH	16
+#define MSHV_TEST_MSR_COMPLETED	20
 
 #ifndef __ASSEMBLER__
 #include <stddef.h>
@@ -66,12 +72,37 @@ _Static_assert(offsetof(struct mshv_test_cpuid_control, edx) ==
 _Static_assert(offsetof(struct mshv_test_cpuid_control, completed) ==
 	       MSHV_TEST_CPUID_COMPLETED, "guest CPUID completion offset");
 
+struct mshv_test_msr_control {
+	__u32 index;
+	__u32 value_low;
+	__u32 value_high;
+	__u32 result_low;
+	__u32 result_high;
+	__u32 completed;
+};
+
+_Static_assert(offsetof(struct mshv_test_msr_control, index) ==
+	       MSHV_TEST_MSR_INDEX, "guest MSR index offset");
+_Static_assert(offsetof(struct mshv_test_msr_control, value_low) ==
+	       MSHV_TEST_MSR_VALUE_LOW, "guest MSR write low offset");
+_Static_assert(offsetof(struct mshv_test_msr_control, value_high) ==
+	       MSHV_TEST_MSR_VALUE_HIGH, "guest MSR write high offset");
+_Static_assert(offsetof(struct mshv_test_msr_control, result_low) ==
+	       MSHV_TEST_MSR_RESULT_LOW, "guest MSR read low offset");
+_Static_assert(offsetof(struct mshv_test_msr_control, result_high) ==
+	       MSHV_TEST_MSR_RESULT_HIGH, "guest MSR read high offset");
+_Static_assert(offsetof(struct mshv_test_msr_control, completed) ==
+	       MSHV_TEST_MSR_COMPLETED, "guest MSR completion offset");
+
 #if defined(__x86_64__)
 extern const unsigned char mshv_guest_io_start[], mshv_guest_io_end[];
 extern const unsigned char mshv_guest_loop_start[], mshv_guest_loop_end[];
 extern const unsigned char mshv_guest_cow_start[], mshv_guest_cow_write[];
 extern const unsigned char mshv_guest_cow_end[];
 extern const unsigned char mshv_guest_cpuid_start[], mshv_guest_cpuid_end[];
+extern const unsigned char mshv_guest_msr_start[], mshv_guest_msr_end[];
+extern const unsigned char mshv_guest_msr_read[], mshv_guest_msr_write[];
+extern const unsigned char mshv_guest_msr_rdmsr[], mshv_guest_msr_wrmsr[];
 #endif
 #endif
 

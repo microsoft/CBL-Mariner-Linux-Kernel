@@ -13,6 +13,9 @@ usage()
 	echo "Random mode invokes mshv -r separately for each case and logs the order."
 	echo "Reports before/after system memory usage in the same log directory."
 	echo "Memory growth warnings use a 64 MiB threshold and do not fail tests."
+	echo "Checks debugfs for new partitions remaining after up to 10 seconds of cleanup."
+	echo "Remaining partitions fail the run; unavailable debugfs skips this check."
+	echo "Avoid unrelated VM creation during the run: partition IDs are system-wide."
 }
 
 random_order=0
@@ -69,6 +72,8 @@ fi
 log_dir=$(mktemp -d "${TMPDIR:-/tmp}/mshv-parallel.XXXXXX") || exit 1
 log_dir=$(cd -- "$log_dir" && pwd) || exit 1
 pids=()
+partition_dir=/sys/kernel/debug/mshv/partition
+partition_check_enabled=0
 
 discover_tests()
 {
@@ -154,6 +159,71 @@ snapshot_memory()
 	fi
 }
 
+snapshot_partitions()
+{
+	local snapshot=$log_dir/partitions-$1.txt
+
+	if ! (
+		set -o pipefail
+		find "$partition_dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' |
+			LC_ALL=C sort
+	) > "$snapshot"; then
+		echo "ERROR: Cannot capture MSHV partitions: $snapshot" >&2
+		return 1
+	fi
+}
+
+prepare_partition_check()
+{
+	if [[ ! -d $partition_dir || ! -r $partition_dir || ! -x $partition_dir ]]; then
+		echo "SKIP: Partition check unavailable; mount debugfs and run as root with MSHV debugfs support." \
+			> "$log_dir/partitions-summary.txt"
+		cat "$log_dir/partitions-summary.txt"
+		return 0
+	fi
+
+	snapshot_partitions before || return 1
+	partition_check_enabled=1
+}
+
+report_partitions()
+{
+	local attempt
+	local remaining=$log_dir/partitions-remaining.txt
+	local summary=$log_dir/partitions-summary.txt
+
+	((partition_check_enabled)) || return 0
+
+	for ((attempt = 0; attempt <= 10; attempt++)); do
+		if ((attempt)); then
+			sleep 1
+		fi
+		snapshot_partitions after || return 1
+		if ! LC_ALL=C comm -13 "$log_dir/partitions-before.txt" \
+			"$log_dir/partitions-after.txt" > "$remaining"; then
+			echo "ERROR: Cannot compare MSHV partitions." >&2
+			return 1
+		fi
+		[[ -s $remaining ]] || break
+	done
+
+	if [[ -s $remaining ]]; then
+		{
+			echo "ERROR: Possible partition leak: new IDs remain after 10 seconds of cleanup:"
+			cat "$remaining"
+			echo "Other VM activity can also create these IDs; inspect the remaining partitions."
+		} > "$summary"
+		cat "$summary"
+		return 1
+	fi
+
+	{
+		echo "PASS: No new MSHV partition IDs remain after worker cleanup."
+		echo "Debugfs removal precedes memory withdrawal; this does not prove all memory was freed."
+	} > "$summary"
+	cat "$summary"
+}
+
 report_memory()
 {
 	snapshot_memory after || return 1
@@ -231,6 +301,7 @@ stop_workers()
 		kill -TERM "${pids[@]}" 2>/dev/null || :
 		wait "${pids[@]}" 2>/dev/null || :
 	fi
+	report_partitions || :
 	report_memory || :
 	echo "Interrupted. Logs: $log_dir" >&2
 	exit "$1"
@@ -323,6 +394,7 @@ if ((random_order)); then
 	discover_tests || exit 1
 fi
 snapshot_memory before || exit 1
+prepare_partition_check || exit 1
 echo "Starting $workers workers, $iterations iterations each. Logs: $log_dir"
 for ((worker = 0; worker < workers; worker++)); do
 	run_worker "$((worker + 1))" &
@@ -338,7 +410,9 @@ done
 pids=()
 
 echo "Completed: $failed_workers/$workers workers had unsuccessful iterations."
+partition_failed=0
+report_partitions || partition_failed=1
 memory_failed=0
 report_memory || memory_failed=1
 echo "Logs: $log_dir"
-((failed_workers == 0 && memory_failed == 0))
+((failed_workers == 0 && memory_failed == 0 && partition_failed == 0))

@@ -8,6 +8,22 @@
 /* Wire layout from include/hyperv/hvhdk.h; intercept type from hvgdk_mini.h. */
 #define MSHV_TEST_INTERCEPT_TYPE_CPUID	2
 
+struct mshv_test_msr_policy {
+	__u32 msr_index;
+	__u32 access_type;
+	__u32 action;
+};
+
+#define MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX	12
+#define MSHV_TEST_ANY_VP				((__u32)-1)
+#define MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT	0x0091
+
+_Static_assert(sizeof(struct mshv_test_msr_policy) == 12, "MSR policy ABI");
+_Static_assert(offsetof(struct mshv_test_msr_policy, access_type) == 4,
+	       "MSR policy access offset");
+_Static_assert(offsetof(struct mshv_test_msr_policy, action) == 8,
+	       "MSR policy action offset");
+
 struct mshv_test_cpuid_override {
 	__u32 function;
 	__u32 index;
@@ -38,6 +54,29 @@ _Static_assert(offsetof(struct mshv_test_cpuid_override, edx) == 36,
 _Static_assert(sizeof(struct mshv_test_cpuid_override) <=
 	       sizeof(((struct mshv_register_intercept_result *)0)->parameters),
 	       "CPUID override fits registration request");
+
+/*
+ * MSR-index results are partition-wide (HV_ANY_VP). The legacy VP ioctl
+ * supplies an individual VP index, so use this input with MSHV_ROOT_HVCALL.
+ */
+struct mshv_test_register_intercept_input {
+	__u64 partition_id;
+	__u32 vp_index;
+	__u32 intercept_type;
+	union {
+		struct mshv_test_cpuid_override cpuid;
+		struct mshv_test_msr_policy msr;
+	} parameters;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct mshv_test_register_intercept_input) == 60,
+	       "register intercept hypercall input ABI");
+_Static_assert(offsetof(struct mshv_test_register_intercept_input, vp_index) == 8,
+	       "register intercept VP offset");
+_Static_assert(offsetof(struct mshv_test_register_intercept_input, intercept_type) == 12,
+	       "register intercept type offset");
+_Static_assert(offsetof(struct mshv_test_register_intercept_input, parameters) == 16,
+	       "register intercept parameters offset");
 
 /* mshv.h only forward-declares this enum; mirror include/hyperv/hvhdk.h. */
 enum hv_translate_gva_result_code {
@@ -128,12 +167,43 @@ struct mshv_test_memory_exit {
 	} payload;
 };
 
+/*
+ * Prefix of HV_X64_EXCEPTION_INTERCEPT_MESSAGE, including the message header.
+ * The remaining exception payload is not needed to identify an MSR fault.
+ */
+struct mshv_test_exception_exit {
+	__u32 message_type;
+	__u8 payload_size;
+	__u8 message_flags;
+	__u16 reserved;
+	__u64 sender;
+	struct {
+		__u32 vp_index;
+		__u8 instruction_length_and_cr8;
+		__u8 access_type;
+		__u16 execution_state;
+		struct mshv_test_segment cs;
+		__u64 rip;
+		__u64 rflags;
+		__u16 vector;
+		__u8 exception_info;
+		__u8 instruction_byte_count;
+		__u32 error_code;
+	} payload;
+};
+
 _Static_assert(sizeof(struct hv_register_assoc) == 32, "register ABI");
 _Static_assert(sizeof(struct mshv_test_memory_exit) == 96, "memory exit ABI");
+_Static_assert(sizeof(struct mshv_test_exception_exit) == 64, "exception exit prefix ABI");
+_Static_assert(offsetof(struct mshv_test_exception_exit, payload.vector) == 56,
+	       "exception vector offset");
+_Static_assert(offsetof(struct mshv_test_exception_exit, payload.error_code) == 60,
+	       "exception error code offset");
 
 #define MSHV_TEST_GPA_INTERCEPT		0x80000001U
 #define MSHV_TEST_UNMAPPED_GPA		0x80000000U
 #define MSHV_TEST_IO_INTERCEPT		0x80010000U
+#define MSHV_TEST_EXCEPTION_INTERCEPT	0x80010003U
 
 struct mshv_test_vp {
 	struct mshv_test_vm *vm;

@@ -78,6 +78,38 @@ mshv_guest_cpuid_start:
 	jmp 1b
 mshv_guest_cpuid_end:
 	check_guest_size mshv_guest_cpuid_start, mshv_guest_cpuid_end
+
+	/* DS points at the MSR control page; a fault leaves completed clear. */
+	.global mshv_guest_msr_start, mshv_guest_msr_end
+	.global mshv_guest_msr_read, mshv_guest_msr_write
+	.global mshv_guest_msr_rdmsr, mshv_guest_msr_wrmsr
+mshv_guest_msr_start:
+mshv_guest_msr_read:
+	movl %ds:MSHV_TEST_MSR_INDEX, %ecx
+	movl %ds:MSHV_TEST_MSR_RESULT_LOW, %eax
+	movl %ds:MSHV_TEST_MSR_RESULT_HIGH, %edx
+mshv_guest_msr_rdmsr:
+	rdmsr
+	movl %eax, %ds:MSHV_TEST_MSR_RESULT_LOW
+	movl %edx, %ds:MSHV_TEST_MSR_RESULT_HIGH
+	movl $1, %ds:MSHV_TEST_MSR_COMPLETED
+	movb $MSHV_TEST_IO_VALUE, %al
+	outb %al, $MSHV_TEST_IO_PORT
+1:
+	jmp 1b
+mshv_guest_msr_write:
+	movl %ds:MSHV_TEST_MSR_INDEX, %ecx
+	movl %ds:MSHV_TEST_MSR_VALUE_LOW, %eax
+	movl %ds:MSHV_TEST_MSR_VALUE_HIGH, %edx
+mshv_guest_msr_wrmsr:
+	wrmsr
+	movl $1, %ds:MSHV_TEST_MSR_COMPLETED
+	movb $MSHV_TEST_IO_VALUE, %al
+	outb %al, $MSHV_TEST_IO_PORT
+2:
+	jmp 2b
+mshv_guest_msr_end:
+	check_guest_size mshv_guest_msr_start, mshv_guest_msr_end
 #endif
 
 	.section .note.GNU-stack,"",%progbits

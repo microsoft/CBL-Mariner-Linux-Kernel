@@ -11,6 +11,30 @@
 #include "../../kselftest_harness.h"
 #include "mshv_vp.h"
 
+#define MSHV_TEST_POISON_BYTE	0xa5
+#define MSHV_TEST_POISON_BYTE_ALT	0x5a
+#define MSHV_TEST_POISON_U32	0xa5a5a5a5U
+#define MSHV_TEST_POISON_U32_ALT	0x5a5a5a5aU
+
+/* On a recorded skip, the caller must also return from fixture setup. */
+static inline bool mshv_test_open_device(struct __test_metadata *_metadata,
+					 int *fd, bool require_4k_pages)
+{
+	if (geteuid())
+		SKIP(return false, "MSHV tests require root");
+	if (require_4k_pages && sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return false, "This fixture requires 4 KiB host pages");
+
+	*fd = open(MSHV_PATH, O_RDWR | O_CLOEXEC);
+	if (*fd < 0 &&
+	    (errno == ENOENT || errno == ENODEV || errno == ENXIO))
+		SKIP(return false, "%s is unavailable", MSHV_PATH);
+
+	ASSERT_GE(*fd, 0)
+		TH_LOG("open(%s) failed: %s", MSHV_PATH, strerror(errno));
+	return true;
+}
+
 static inline void expect_ioctl_errno(struct __test_metadata *_metadata, int fd,
 				      unsigned long request, void *arg,
 				      int expected_errno)
@@ -93,7 +117,7 @@ static inline void translate_expect(struct __test_metadata *_metadata, int vp_fd
 #endif
 
 #if defined(MSHV_GET_GPAP_RANGE_ACCESS)
-#define MSHV_TEST_RANGE_SENTINEL	0xa5
+#define MSHV_TEST_RANGE_SENTINEL	MSHV_TEST_POISON_BYTE
 #define MSHV_TEST_RANGE_BASE	0x100
 #define MSHV_TEST_RANGE_PAGES	(MSHV_GET_GPA_ACCESS_STATES_BATCH_SIZE + 1)
 
@@ -214,7 +238,7 @@ static inline void gpap_bitmap_expect(struct __test_metadata *_metadata, int fd,
 	ASSERT_LE(count, (size_t)MSHV_TEST_BITMAP_PAGES);
 	for (args.access_type = MSHV_GPAP_ACCESS_TYPE_ACCESSED;
 	     args.access_type <= MSHV_GPAP_ACCESS_TYPE_DIRTY; args.access_type++) {
-		memset(bitmap, 0xa5, sizeof(bitmap));
+		memset(bitmap, MSHV_TEST_POISON_BYTE, sizeof(bitmap));
 		ASSERT_EQ(0, ioctl(fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args));
 		for (i = 0; i < count; i++) {
 			EXPECT_EQ((expected[i] >> args.access_type) & 1,
@@ -331,10 +355,10 @@ static inline void cpuid_run_guest(struct __test_metadata *_metadata, int vp_fd,
 	*control = (struct mshv_test_cpuid_control) {
 		.function = function,
 		.index = index,
-		.eax = 0xa5a5a5a5,
-		.ebx = 0xa5a5a5a5,
-		.ecx = 0xa5a5a5a5,
-		.edx = 0xa5a5a5a5,
+		.eax = MSHV_TEST_POISON_U32,
+		.ebx = MSHV_TEST_POISON_U32,
+		.ecx = MSHV_TEST_POISON_U32,
+		.edx = MSHV_TEST_POISON_U32,
 	};
 	ASSERT_EQ(0, mshv_test_vp_set_entry(vp_fd, MSHV_TEST_CODE_GPA));
 	ASSERT_EQ(0, mshv_test_vp_run(vp_fd, &run))
@@ -427,6 +451,127 @@ static inline void cpuid_expect_guest_result(struct __test_metadata *_metadata,
 		TH_LOG("guest CPUID leaf=%#x index=%#x ECX", expected->function, expected->index);
 	EXPECT_EQ(expected->edx, control->edx)
 		TH_LOG("guest CPUID leaf=%#x index=%#x EDX", expected->function, expected->index);
+}
+
+static inline bool msr_set_default_action(struct __test_metadata *_metadata,
+					   struct mshv_test_vm *vm, __u32 action)
+{
+	struct mshv_partition_property property = {
+		.property_code = MSHV_TEST_PROPERTY_MSR_ACTION,
+	};
+	__u16 status = UINT16_MAX;
+	int ret, error;
+
+	ret = mshv_test_vm_set_msr_action(vm, action, &status);
+	error = errno;
+	/* Unknown property, unavailable policy value, or unavailable feature. */
+	if (ret < 0 && (status == 0x9 || status == 0xa || status == 0x1e)) {
+		TH_LOG("MSR default action %u unavailable: status=%#x errno=%d",
+		       action, status, error);
+		return false;
+	}
+	ASSERT_EQ(0, ret)
+		TH_LOG("setting MSR default action %u: status=%#x errno=%d (%s)",
+		       action, status, error, strerror(error));
+	ASSERT_EQ(0, status);
+	ASSERT_EQ(0, ioctl(vm->partition_fd, MSHV_GET_PARTITION_PROPERTY, &property))
+		TH_LOG("reading MSR default action: %s", strerror(errno));
+	ASSERT_EQ((__u64)action, property.property_value);
+	return true;
+}
+
+static inline void msr_new_vp(struct __test_metadata *_metadata,
+			       struct mshv_test_vm *vm, int *vp_fd, __u32 *vp_index)
+{
+	struct mshv_create_vp create;
+	int ret;
+
+	if (*vp_fd >= 0) {
+		ret = close(*vp_fd);
+		*vp_fd = -1;
+		ASSERT_EQ(0, ret);
+		/* Closing a VP fd does not free its index until partition teardown. */
+		(*vp_index)++;
+	}
+	create = (struct mshv_create_vp) { .vp_index = *vp_index };
+	*vp_fd = ioctl(vm->partition_fd, MSHV_CREATE_VP, &create);
+	ASSERT_GE(*vp_fd, 0)
+		TH_LOG("creating MSR VP%u: %s", *vp_index, strerror(errno));
+	ASSERT_EQ(0, mshv_test_vp_setup(*vp_fd, MSHV_TEST_CODE_GPA,
+				      MSHV_TEST_CONTROL_GPA))
+		TH_LOG("initializing MSR VP%u: %s", *vp_index, strerror(errno));
+}
+
+/* Return true only for an intercepted #GP at the requested MSR instruction. */
+static inline bool msr_run_guest(struct __test_metadata *_metadata,
+				  int vp_fd, __u32 vp_index,
+				  struct mshv_test_msr_control *control,
+				  __u32 index, bool write, __u64 value)
+{
+	const unsigned char *entry = write ? mshv_guest_msr_write : mshv_guest_msr_read;
+	const unsigned char *instruction = write ? mshv_guest_msr_wrmsr : mshv_guest_msr_rdmsr;
+	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_RAX };
+	struct mshv_vp_registers args = { .count = 1, .regs = &reg };
+	struct mshv_test_exception_exit message;
+	struct mshv_run_vp run;
+	bool fault;
+
+	*control = (struct mshv_test_msr_control) {
+		.index = index,
+		.value_low = value,
+		.value_high = value >> 32,
+		.result_low = MSHV_TEST_POISON_U32,
+		.result_high = MSHV_TEST_POISON_U32_ALT,
+	};
+	ASSERT_EQ(0, mshv_test_vp_set_entry(vp_fd, MSHV_TEST_CODE_GPA +
+					  (entry - mshv_guest_msr_start)));
+	ASSERT_EQ(0, mshv_test_vp_run(vp_fd, &run))
+		TH_LOG("VP%u %s MSR=%#x: %s", vp_index,
+		       write ? "WRMSR" : "RDMSR", index, strerror(errno));
+	memcpy(&message, run.msg_buf, sizeof(message));
+	fault = message.message_type == MSHV_TEST_EXCEPTION_INTERCEPT;
+	if (fault) {
+		ASSERT_GE(message.payload_size, sizeof(message.payload));
+		ASSERT_EQ(MSHV_TEST_EXCEPTION_GP, message.payload.vector);
+		ASSERT_EQ((__u64)MSHV_TEST_CODE_GPA, message.payload.cs.base);
+		ASSERT_EQ((__u64)(instruction - mshv_guest_msr_start), message.payload.rip);
+		ASSERT_EQ(0U, message.payload.exception_info & 2U);
+		if (message.payload.exception_info & 1U)
+			ASSERT_EQ(0U, message.payload.error_code);
+		ASSERT_EQ(0U, control->completed);
+	} else {
+		ASSERT_EQ(MSHV_TEST_IO_INTERCEPT, message.message_type) {
+			TH_LOG("VP%u %s MSR=%#x: unexpected exit", vp_index,
+			       write ? "WRMSR" : "RDMSR", index);
+			mshv_test_log_exit(_metadata, &run);
+		}
+		ASSERT_GE(message.payload_size, sizeof(message.payload.vp_index));
+		ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args));
+		ASSERT_EQ(MSHV_TEST_IO_VALUE, (__u8)reg.value.reg64);
+		ASSERT_EQ(1U, control->completed);
+	}
+	ASSERT_EQ(vp_index, message.payload.vp_index);
+	EXPECT_EQ(index, control->index);
+	EXPECT_EQ((__u32)value, control->value_low);
+	EXPECT_EQ((__u32)(value >> 32), control->value_high);
+	if (write || fault) {
+		EXPECT_EQ(MSHV_TEST_POISON_U32, control->result_low);
+		EXPECT_EQ(MSHV_TEST_POISON_U32_ALT, control->result_high);
+	}
+	TH_LOG("VP%u %s MSR=%#x: %s, result=%#x:%#x", vp_index,
+	       write ? "WRMSR" : "RDMSR", index, fault ? "#GP" : "completed",
+	       control->result_high, control->result_low);
+	return fault;
+}
+
+static inline void msr_expect_read_zero(struct __test_metadata *_metadata,
+					 int vp_fd, __u32 vp_index,
+					 struct mshv_test_msr_control *control,
+					 __u32 index)
+{
+	ASSERT_FALSE(msr_run_guest(_metadata, vp_fd, vp_index, control, index, false, 0));
+	EXPECT_EQ(0U, control->result_low);
+	EXPECT_EQ(0U, control->result_high);
 }
 
 static inline void mshv_test_expect_loop_started(struct __test_metadata *_metadata,
