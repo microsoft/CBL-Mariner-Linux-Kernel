@@ -2071,7 +2071,7 @@ TEST_F(tls, rekey_poll_pending)
 		pfd.events = POLLIN;
 		EXPECT_EQ(poll(&pfd, 1, 5000), 1);
 
-		exit(!__test_passed(_metadata));
+		exit(!_metadata->passed);
 	}
 }
 
@@ -2117,7 +2117,7 @@ TEST_F(tls, rekey_poll_delay)
 		pfd.fd = self->cfd;
 		pfd.events = POLLIN;
 		EXPECT_EQ(poll(&pfd, 1, 5000), 1);
-		exit(!__test_passed(_metadata));
+		exit(!_metadata->passed);
 	}
 }
 
