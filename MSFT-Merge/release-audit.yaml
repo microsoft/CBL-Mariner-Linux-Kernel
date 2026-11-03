@@ -1,0 +1,197 @@
+schema_version: 1
+generated_at: '2026-11-03T21:56:49.355866+00:00'
+status: overridden
+proposed_tag: rolling-lts/mariner-3/6.6.161.1
+candidate_commit: 6057087075ac42d3c5a5c4a8c607af6c61317ca1
+baseline_tag: rolling-lts/mariner-3/6.6.159.1
+baseline_selection: same-kernel-line
+branches:
+  baseline:
+  - branch: config/mariner-3
+    tip_commit: fb945e706e43e4c9e3493d23afa7f35ceda5f710
+    merge_commit: 13782a8b5306464cfcc9702ad6817af7458347c3
+  - branch: feature/dxgkrnl/6.6
+    tip_commit: 7dada8140618711723d849cf4d52e7d481632220
+    merge_commit: 0f4fdb76c09eefc1ce6d34adbafd3bc8289988a6
+  - branch: feature/hvlite_virtio_pmem/6.6
+    tip_commit: de8e3f908a2e9223bbd082d1920aa57a52d540aa
+    merge_commit: dd9bce1de7c52499c6cf0180f96f0d11b29f9b49
+  - branch: feature/cifs/6.6
+    tip_commit: a52e53d1083a548e61630685bccd2eb30772c6a0
+    merge_commit: a537861db14ec088a456a224f23b8304b3e4c7ed
+  - branch: feature/mana/6.6
+    tip_commit: 20419950c297582ea7294bf5bab00c980ca3451e
+    merge_commit: 148ec431c6b810f37f202591b6629d81be422cb9
+  - branch: feature/ipe/6.6
+    tip_commit: 963e4b1f272198277ba665efcc008737f564c492
+    merge_commit: b3a45a8b1b8b73f11fe14984d4cfa93d947f3e55
+  - branch: feature/secure-boot-lockdown/6.6
+    tip_commit: 63a47d0829e5dd8c4cbc42b65adc68999eab7640
+    merge_commit: fef895801ff6a808bffe29402e1626ea9b75472f
+  - branch: feature/mariner-3-tdx/6.6
+    tip_commit: 238edee8dded6898e375ab618a151516f32b2171
+    merge_commit: 889520039d6cb757fd0b66ef4d3cc93ec64708aa
+  - branch: feature/nvidia-gb-200/6.6
+    tip_commit: a25cc4416c906ad6afa3e514befe8f1c4bb6d0b5
+    merge_commit: 399fa59c383c328405ccb90dc6c693687941a06c
+  - branch: feature/gb200-cx8/6.6
+    tip_commit: 02614f8dcda827cef9d6bcb776e2ad3eb44d90de
+    merge_commit: e6deacc5f38d8dfa633ea143a7df684567b6b8aa
+  - branch: feature/jitterentropy/6.6
+    tip_commit: 78cea4b49008ac1afd642ed65a98e2288e93f7c1
+    merge_commit: 368b06d693efd13c923ce3494ef13e432e9dec1f
+  - branch: feature/dm-verity/6.6
+    tip_commit: 269a7149aa67f1bef57209a9fbb1ddf907068596
+    merge_commit: 5b1a22495cc56733c8e76b55847d0cd3303ac35f
+  - branch: feature/reverts/6.6
+    tip_commit: e7f7873c45ec91dc4198f5162dd1d6c47a64cbc4
+    merge_commit: 15dc8d08eaefd83f5b4ffb21fe0debd45191ad31
+  - branch: feature/platform-key-signing/6.6
+    tip_commit: 9b5211f17ec35e06ce4ea559d6b5d1983d028b00
+    merge_commit: 28d2691b2e64ea7b3899dba56da381c8ed3d7d62
+  - branch: feature/netfilter/6.6
+    tip_commit: f2e78395c3fdd3eb4de55c5db0b11ed5c1406aa8
+    merge_commit: c2749492252d6c7c5c22313c09cec8fbddec8ad3
+  - branch: feature/bbr3/6.6
+    tip_commit: 6e32ac039d9e85aaab6458fd587725f2643ada47
+    merge_commit: 76322428d32b76cabaa39c806adb7cf48bf3eea1
+  - branch: feature/cx3/6.6
+    tip_commit: 1587ff66af21988efb1cdedc621175b0457610da
+    merge_commit: 4b6250d860a23a90f09e33e07702b1859b261035
+  - branch: feature/netvsc/6.6
+    tip_commit: d46894d7cd5462f488817c887447108d8484b96e
+    merge_commit: 98b65dee67f6db83c17a4c2f3907ec3183d2fcb9
+  - branch: feature/smc/6.6
+    tip_commit: d21c325d8fb09a4103b6a72bcec4a484567d359d
+    merge_commit: fa803d2357a656ed9e8274bc1da620fb844a1ac0
+  - branch: feature/fips/6.6
+    tip_commit: cc7aba10ce110ba2f2894be785a7c4c933014488
+    merge_commit: 9609c72ed4d566490fab84d8ff3a7daf5d245ca3
+  - branch: feature/sec-fixes/6.6
+    tip_commit: 6436c12a2ced865a3382b867e3882d08c2d2bf8d
+    merge_commit: null
+  - branch: feature/rdma/6.6
+    tip_commit: a22ca2c0b30d76e8c1fa742f28b17af6167b8011
+    merge_commit: 8792f132d6db796ee2839e86e6347b026e08f430
+  current:
+  - branch: config/mariner-3
+    tip_commit: fb945e706e43e4c9e3493d23afa7f35ceda5f710
+    merge_commit: 503af8aa1b0946f8b4530b5d32e683527b518544
+  - branch: feature/dxgkrnl/6.6
+    tip_commit: 88462900718ec1f13c38d2d65b79414cb6b24af3
+    merge_commit: 65487f668d5831d8692465573123a85b09ead100
+  - branch: feature/hvlite_virtio_pmem/6.6
+    tip_commit: de8e3f908a2e9223bbd082d1920aa57a52d540aa
+    merge_commit: 9d0fcbbd64b8eb97f971b05b2f38463564ca3429
+  - branch: feature/cifs/6.6
+    tip_commit: aff081fad5802df7026d72bb20b7547b24e6b0ff
+    merge_commit: 07fa1d88df70ecc8b6e59111622d9eeb9a4ebc1f
+  - branch: feature/mana/6.6
+    tip_commit: 11db5089f41196df9a91d8ab4d034051a165180a
+    merge_commit: 6981235860efb053b41b0cc1dfc0c1300eb88bb6
+  - branch: feature/ipe/6.6
+    tip_commit: 963e4b1f272198277ba665efcc008737f564c492
+    merge_commit: d1f8c31c1eea7f494a8fdabb2a42b941caa90702
+  - branch: feature/secure-boot-lockdown/6.6
+    tip_commit: 63a47d0829e5dd8c4cbc42b65adc68999eab7640
+    merge_commit: d8b09e06c106e7a834d8e0fe11ca99dfa25ac9c4
+  - branch: feature/mariner-3-tdx/6.6
+    tip_commit: 238edee8dded6898e375ab618a151516f32b2171
+    merge_commit: 1b1d43e9728bb761261a551197807c7f8b3cbb1c
+  - branch: feature/nvidia-gb-200/6.6
+    tip_commit: a25cc4416c906ad6afa3e514befe8f1c4bb6d0b5
+    merge_commit: b2fa7afda05e315bf8307026f7e701465f16ecf8
+  - branch: feature/gb200-cx8/6.6
+    tip_commit: 6427b25207fe33ea54858d69827ebabe15ae3513
+    merge_commit: 2a2f310024bac4c75367e5dbee4baaffecca8eb4
+  - branch: feature/jitterentropy/6.6
+    tip_commit: 78cea4b49008ac1afd642ed65a98e2288e93f7c1
+    merge_commit: 8a0126b81118f34be895fe77740b7a762a15f34f
+  - branch: feature/dm-verity/6.6
+    tip_commit: 269a7149aa67f1bef57209a9fbb1ddf907068596
+    merge_commit: 8cf0d639cea6ca3d37182bf0d42da04c46f3efce
+  - branch: feature/reverts/6.6
+    tip_commit: 3474e7ee05a4970875a4124461b7c3a2eefbe97a
+    merge_commit: 8e75f7818940f21affc7e2889b9710a1479bf798
+  - branch: feature/platform-key-signing/6.6
+    tip_commit: 9b5211f17ec35e06ce4ea559d6b5d1983d028b00
+    merge_commit: 4007268646fb4ee9910b1c55fef244c30f293602
+  - branch: feature/netfilter/6.6
+    tip_commit: f2e78395c3fdd3eb4de55c5db0b11ed5c1406aa8
+    merge_commit: fcd3f9433d343b87118544b26b5599cd59697771
+  - branch: feature/bbr3/6.6
+    tip_commit: 6e32ac039d9e85aaab6458fd587725f2643ada47
+    merge_commit: c9c1a2b72d4429c85f0a1c493a729e6e26b61bf8
+  - branch: feature/cx3/6.6
+    tip_commit: 1587ff66af21988efb1cdedc621175b0457610da
+    merge_commit: 611f6eba88ef797fb6afe94a2bf792e7a9dafb5a
+  - branch: feature/netvsc/6.6
+    tip_commit: d46894d7cd5462f488817c887447108d8484b96e
+    merge_commit: 9088e7cb03adcd5bd1cd9c5ad9f88b39a5110321
+  - branch: feature/smc/6.6
+    tip_commit: d21c325d8fb09a4103b6a72bcec4a484567d359d
+    merge_commit: d83f3f2642a0b83d3f4a00fa61544a945b64ce46
+  - branch: feature/fips/6.6
+    tip_commit: cc7aba10ce110ba2f2894be785a7c4c933014488
+    merge_commit: 5ec90e5a2269e688f0e0b208b17ea35a33a45aa4
+  - branch: feature/sec-fixes/6.6
+    tip_commit: 6436c12a2ced865a3382b867e3882d08c2d2bf8d
+    merge_commit: null
+  - branch: feature/rdma/6.6
+    tip_commit: a22ca2c0b30d76e8c1fa742f28b17af6167b8011
+    merge_commit: 6057087075ac42d3c5a5c4a8c607af6c61317ca1
+  added: []
+  removed: []
+  updated:
+  - branch: feature/dxgkrnl/6.6
+    previous_tip: 7dada8140618711723d849cf4d52e7d481632220
+    current_tip: 88462900718ec1f13c38d2d65b79414cb6b24af3
+  - branch: feature/cifs/6.6
+    previous_tip: a52e53d1083a548e61630685bccd2eb30772c6a0
+    current_tip: aff081fad5802df7026d72bb20b7547b24e6b0ff
+  - branch: feature/mana/6.6
+    previous_tip: 20419950c297582ea7294bf5bab00c980ca3451e
+    current_tip: 11db5089f41196df9a91d8ab4d034051a165180a
+  - branch: feature/gb200-cx8/6.6
+    previous_tip: 02614f8dcda827cef9d6bcb776e2ad3eb44d90de
+    current_tip: 6427b25207fe33ea54858d69827ebabe15ae3513
+  - branch: feature/reverts/6.6
+    previous_tip: e7f7873c45ec91dc4198f5162dd1d6c47a64cbc4
+    current_tip: 3474e7ee05a4970875a4124461b7c3a2eefbe97a
+  reordered: []
+missing_patches:
+- branch: feature/mana/6.6
+  commit: 8c0a6a11f04ce920888bf234aaaf6558b7b65538
+  short_commit: 8c0a6a11f04c
+  subject: 'net: mana: Allow variable size indirection table'
+- branch: feature/gb200-cx8/6.6
+  commit: 1a0966b41ac63be6cd4a5e8ba86149f14ab1b6d2
+  short_commit: 1a0966b41ac6
+  subject: 'RDMA/mlx5: Add support to multi-plane device and port'
+- branch: feature/gb200-cx8/6.6
+  commit: d9e24823cfc814badbddac6f38eed4b3a6560aef
+  short_commit: d9e24823cfc8
+  subject: 'RDMA/core: Introduce "name_assign_type" for an IB device'
+- branch: feature/gb200-cx8/6.6
+  commit: 30ead5de6575ceeb57aec6c802edefb5ff53f306
+  short_commit: 30ead5de6575
+  subject: 'RDMA/mlx5: Introduce the ''data direct'' driver'
+- branch: feature/gb200-cx8/6.6
+  commit: 60aaf877a3b34cba0a4d3d6f37f17ea2bd0e5fa0
+  short_commit: 60aaf877a3b3
+  subject: 'RDMA/mlx5: Add support for DMABUF MR registrations with Data-direct'
+- branch: feature/gb200-cx8/6.6
+  commit: c34a0ffdba8467326e7a5dc372de1b906ba5330f
+  short_commit: c34a0ffdba84
+  subject: 'net/mlx5: DR, moved all the SWS code into a separate directory'
+- branch: feature/reverts/6.6
+  commit: 55376220bb944e688f5829262426e3b3baa51f31
+  short_commit: 55376220bb94
+  subject: 'Revert "PCI: Move Resizable BAR code to rebar.c"'
+- branch: feature/reverts/6.6
+  commit: e7f7873c45ec91dc4198f5162dd1d6c47a64cbc4
+  short_commit: e7f7873c45ec
+  subject: 'Revert "PCI: Fix restoring BARs on BAR resize rollback path"'
+inspection_errors: []
+override_used: true
+tag_creation_allowed: true
