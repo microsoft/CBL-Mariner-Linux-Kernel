@@ -1355,6 +1355,187 @@ TEST_F_TIMEOUT(mshv_cpuid, register_intercept_readonly_input, 20)
 	cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected);
 }
 
+FIXTURE(mshv_interrupt) {
+	int fd;
+	__u32 apic_id;
+	struct mshv_test_vm vm;
+	struct mshv_test_vp vp;
+	struct mshv_test_runner runner;
+	struct mshv_test_memory ivt;
+	struct mshv_test_interrupt_control *control;
+	void *scratch;
+};
+
+FIXTURE_SETUP(mshv_interrupt)
+{
+	const struct mshv_test_program program = {
+		.start = mshv_guest_interrupt_start,
+		.size = mshv_guest_interrupt_end - mshv_guest_interrupt_start,
+	};
+	struct mshv_test_ivt_entry *ivt;
+	const char *step;
+	size_t i;
+	int ret;
+
+	self->fd = -1;
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	self->vp.fd = -1;
+	self->vp.control = MAP_FAILED;
+	self->ivt.addr = MAP_FAILED;
+	self->scratch = MAP_FAILED;
+	if (!mshv_test_open_device(_metadata, &self->fd, true))
+		return;
+	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
+	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
+	self->ivt.region = (struct mshv_user_mem_region) {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_IVT_GPA / MSHV_HV_PAGE_SIZE,
+	};
+	ASSERT_EQ(0, mshv_test_memory_map(self->vm.partition_fd, &self->ivt, true));
+	ivt = self->ivt.addr;
+	for (i = 0; i < MSHV_TEST_IVT_ENTRIES; i++) {
+		ivt[i].segment = MSHV_TEST_CODE_GPA >> 4;
+		ivt[i].offset = mshv_guest_interrupt_unexpected - mshv_guest_interrupt_start;
+	}
+	ivt[MSHV_TEST_INTERRUPT_VECTOR].offset =
+		mshv_guest_interrupt_handler - mshv_guest_interrupt_start;
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp, &self->vm, 0,
+				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+	self->control = (void *)self->vp.control;
+	self->control->vector = MSHV_TEST_POISON_U32;
+	ret = mshv_test_vp_setup_interrupts(self->vp.fd, MSHV_TEST_IVT_GPA,
+					   &self->apic_id, &step);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "%s is unavailable", step);
+	ASSERT_EQ(0, ret)
+		TH_LOG("initializing interrupt VP at %s: %s", step, strerror(errno));
+	self->scratch = mmap(NULL, 2 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, self->scratch);
+	ASSERT_EQ(0, mprotect(self->scratch + MSHV_HV_PAGE_SIZE,
+			      MSHV_HV_PAGE_SIZE, PROT_NONE));
+}
+
+FIXTURE_TEARDOWN(mshv_interrupt)
+{
+	_metadata->trigger = 0;
+	if (mshv_test_loop_stop_and_join(&self->runner, 2000)) {
+		TH_LOG("cannot join interrupt RUN worker: %s", strerror(errno));
+		_exit(KSFT_FAIL);
+	}
+	EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp));
+	if (self->ivt.registered) {
+		self->ivt.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->ivt.region));
+	}
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
+	if (self->ivt.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->ivt.addr, self->ivt.region.size));
+	if (self->scratch != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->scratch, 2 * MSHV_HV_PAGE_SIZE));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * With an interrupt-ready x86 VP and an enabled LAPIC, a fixed edge interrupt
+ * addressed to that LAPIC must reach the requested handler exactly once and
+ * produce the expected I/O exit, without modifying the ioctl request.
+ */
+TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_delivery, 20)
+{
+	struct mshv_assert_interrupt request = {
+		.control = MSHV_TEST_INTERRUPT_FIXED_EDGE_PHYSICAL,
+		.dest_addr = self->apic_id,
+		.vector = MSHV_TEST_INTERRUPT_VECTOR,
+	};
+	const struct mshv_assert_interrupt original = request;
+
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ASSERT_INTERRUPT, &request))
+		TH_LOG("injecting vector %#x to APIC %#x: %s",
+		       request.vector, self->apic_id, strerror(errno));
+	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
+	mshv_test_expect_interrupt(_metadata, &self->runner);
+}
+
+/*
+ * With a stopped x86 VP and an enabled LAPIC, inaccessible or partially
+ * readable requests must fail with EFAULT without changing input bytes,
+ * guest control, pending interruption, IRR, or ISR. A valid injection
+ * afterwards must still reach the guest.
+ */
+TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_bad_address, 20)
+{
+	struct mshv_assert_interrupt request = {
+		.control = MSHV_TEST_INTERRUPT_FIXED_EDGE_PHYSICAL,
+		.dest_addr = self->apic_id,
+		.vector = MSHV_TEST_INTERRUPT_VECTOR,
+	};
+	const struct mshv_test_interrupt_control control = *self->control;
+	struct mshv_test_interrupt_state before, after;
+	const size_t prefix = sizeof(request) - 1;
+	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - prefix;
+	void *bad_args[] = { NULL, self->scratch + MSHV_HV_PAGE_SIZE, partial };
+	__u8 readable[MSHV_HV_PAGE_SIZE];
+	const char *step;
+	size_t i;
+	int ret;
+
+	memset(self->scratch, MSHV_TEST_POISON_BYTE, MSHV_HV_PAGE_SIZE);
+	memcpy(partial, &request, prefix);
+	memcpy(readable, self->scratch, sizeof(readable));
+	ret = mshv_test_vp_get_interrupt_state(self->vp.fd, &before, &step);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "%s is unavailable", step);
+	ASSERT_EQ(0, ret)
+		TH_LOG("reading initial interrupt state at %s: %s", step, strerror(errno));
+	for (i = 0; i < ARRAY_SIZE(bad_args); i++) {
+		expect_ioctl_errno(_metadata, self->vm.partition_fd,
+				   MSHV_ASSERT_INTERRUPT, bad_args[i], EFAULT);
+		EXPECT_EQ(0, memcmp(readable, self->scratch, sizeof(readable)))
+			TH_LOG("bad-address case %zu changed readable input", i);
+		EXPECT_EQ(0, memcmp(&control, self->control, sizeof(control)));
+		ret = mshv_test_vp_get_interrupt_state(self->vp.fd, &after, &step);
+		ASSERT_EQ(0, ret)
+			TH_LOG("reading interrupt state at %s: %s", step, strerror(errno));
+		EXPECT_EQ(0, memcmp(&before, &after, sizeof(before)))
+			TH_LOG("bad-address case %zu changed pending interrupt state", i);
+	}
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ASSERT_INTERRUPT, &request))
+		TH_LOG("valid injection after rejected requests: %s", strerror(errno));
+	mshv_test_expect_interrupt(_metadata, &self->runner);
+}
+
+/*
+ * With an interrupt-ready x86 VP and a valid request in a read-only mapping,
+ * this input-only ioctl must deliver the requested interrupt and leave the
+ * request unchanged, rather than attempting a copyback.
+ */
+TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_readonly_input, 20)
+{
+	const struct mshv_assert_interrupt request = {
+		.control = MSHV_TEST_INTERRUPT_FIXED_EDGE_PHYSICAL,
+		.dest_addr = self->apic_id,
+		.vector = MSHV_TEST_INTERRUPT_VECTOR,
+	};
+
+	memcpy(self->scratch, &request, sizeof(request));
+	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ASSERT_INTERRUPT, self->scratch))
+		TH_LOG("injecting from read-only input: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&request, self->scratch, sizeof(request)));
+	mshv_test_expect_interrupt(_metadata, &self->runner);
+}
+
 #define MSHV_TEST_MSR_WRITE_VALUE		0x0123456789abcdefULL
 #define MSHV_TEST_MSR_WRITE_VALUE_ALT	0xfedcba9876543210ULL
 

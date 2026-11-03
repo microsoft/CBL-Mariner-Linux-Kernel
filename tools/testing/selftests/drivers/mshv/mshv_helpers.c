@@ -219,7 +219,8 @@ int mshv_test_vm_load_program(struct mshv_test_vm *vm,
 	int saved_errno;
 
 	if (!program->size || program->size > mem.size ||
-	    code_gpa >= 0x100000 || code_gpa % MSHV_HV_PAGE_SIZE ||
+	    code_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
+	    code_gpa % MSHV_HV_PAGE_SIZE ||
 	    vm->code != MAP_FAILED) {
 		errno = EINVAL;
 		return -1;

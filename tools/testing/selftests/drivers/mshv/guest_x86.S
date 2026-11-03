@@ -46,6 +46,37 @@ mshv_guest_loop_start:
 mshv_guest_loop_end:
 	check_guest_size mshv_guest_loop_start, mshv_guest_loop_end
 
+	/* One-shot receiver: exit inside the handler; EOI/IRET are not exercised. */
+	.global mshv_guest_interrupt_start, mshv_guest_interrupt_end
+	.global mshv_guest_interrupt_handler, mshv_guest_interrupt_unexpected
+	.global mshv_guest_interrupt_exit
+mshv_guest_interrupt_start:
+	sti
+	nop
+	movl $1, %ds:MSHV_TEST_LOOP_STARTED
+1:
+	cmpl $0, %ds:MSHV_TEST_LOOP_STOP
+	jne 2f
+	pause
+	jmp 1b
+mshv_guest_interrupt_handler:
+	movl $MSHV_TEST_INTERRUPT_VECTOR, %ds:MSHV_TEST_INTERRUPT_RECEIVED
+	jmp 3f
+mshv_guest_interrupt_unexpected:
+	movl $MSHV_TEST_INTERRUPT_UNEXPECTED, %ds:MSHV_TEST_INTERRUPT_RECEIVED
+3:
+	incl %ds:MSHV_TEST_INTERRUPT_COUNT
+2:
+	cli
+	incl %ds:MSHV_TEST_LOOP_EXITS
+	movb $MSHV_TEST_IO_VALUE, %al
+mshv_guest_interrupt_exit:
+	outb %al, $MSHV_TEST_IO_PORT
+4:
+	jmp 4b
+mshv_guest_interrupt_end:
+	check_guest_size mshv_guest_interrupt_start, mshv_guest_interrupt_end
+
 	/* Real-mode COW guest: CS base 0x1000, DS base 0. */
 	.global mshv_guest_cow_start, mshv_guest_cow_write, mshv_guest_cow_end
 mshv_guest_cow_start:

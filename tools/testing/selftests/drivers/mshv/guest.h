@@ -24,6 +24,12 @@
 #define MSHV_TEST_MSR_RESULT_LOW	12
 #define MSHV_TEST_MSR_RESULT_HIGH	16
 #define MSHV_TEST_MSR_COMPLETED	20
+#define MSHV_TEST_IVT_GPA		0
+#define MSHV_TEST_IVT_ENTRIES	256
+#define MSHV_TEST_INTERRUPT_VECTOR	0x40
+#define MSHV_TEST_INTERRUPT_UNEXPECTED	0xffffffff
+#define MSHV_TEST_INTERRUPT_COUNT	12
+#define MSHV_TEST_INTERRUPT_RECEIVED	16
 
 #ifndef __ASSEMBLER__
 #include <stddef.h>
@@ -46,6 +52,25 @@ _Static_assert(offsetof(struct mshv_test_loop_control, started) ==
 	       MSHV_TEST_LOOP_STARTED, "guest started offset");
 _Static_assert(offsetof(struct mshv_test_loop_control, exits) ==
 	       MSHV_TEST_LOOP_EXITS, "guest exit count offset");
+
+struct mshv_test_ivt_entry {
+	__u16 offset;
+	__u16 segment;
+};
+
+struct mshv_test_interrupt_control {
+	struct mshv_test_loop_control loop;
+	__u32 count;
+	__u32 vector;
+};
+
+_Static_assert(sizeof(struct mshv_test_ivt_entry) == 4, "real-mode IVT entry");
+_Static_assert(offsetof(struct mshv_test_interrupt_control, loop) == 0,
+	       "interrupt guest runner control offset");
+_Static_assert(offsetof(struct mshv_test_interrupt_control, count) ==
+	       MSHV_TEST_INTERRUPT_COUNT, "guest interrupt count offset");
+_Static_assert(offsetof(struct mshv_test_interrupt_control, vector) ==
+	       MSHV_TEST_INTERRUPT_RECEIVED, "guest interrupt vector offset");
 
 struct mshv_test_cpuid_control {
 	__u32 function;
@@ -103,6 +128,9 @@ extern const unsigned char mshv_guest_cpuid_start[], mshv_guest_cpuid_end[];
 extern const unsigned char mshv_guest_msr_start[], mshv_guest_msr_end[];
 extern const unsigned char mshv_guest_msr_read[], mshv_guest_msr_write[];
 extern const unsigned char mshv_guest_msr_rdmsr[], mshv_guest_msr_wrmsr[];
+extern const unsigned char mshv_guest_interrupt_start[], mshv_guest_interrupt_end[];
+extern const unsigned char mshv_guest_interrupt_handler[], mshv_guest_interrupt_unexpected[];
+extern const unsigned char mshv_guest_interrupt_exit[];
 #endif
 #endif
 

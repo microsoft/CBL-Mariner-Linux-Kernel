@@ -32,7 +32,7 @@ int mshv_test_vp_set_entry(int vp_fd, __u64 entry_gpa)
 		.regs = regs,
 	};
 
-	if (entry_gpa >= 0x100000) {
+	if (entry_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -86,7 +86,8 @@ int mshv_test_vp_setup(int vp_fd, __u64 entry_gpa, __u64 data_gpa)
 		regs[i].value.segment.attributes = 0x93;
 	}
 
-	if (entry_gpa >= 0x100000 || data_gpa >= 0x100000 ||
+	if (entry_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
+	    data_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
 	    (data_gpa & 0xf)) {
 		errno = EINVAL;
 		return -1;
@@ -147,6 +148,130 @@ int mshv_test_vp_setup_paging32(int vp_fd, __u64 page_directory_gpa)
 	return ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args);
 }
 
+static void *mshv_test_vp_map_lapic(int vp_fd, const char **step)
+{
+	struct mshv_get_set_vp_state state = {
+		.type = MSHV_VP_STATE_LAPIC,
+		.buf_sz = MSHV_HV_PAGE_SIZE,
+	};
+	void *page;
+	int saved_errno;
+
+	*step = "allocating LAPIC state buffer";
+	page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (page == MAP_FAILED)
+		return MAP_FAILED;
+	state.buf_ptr = (uintptr_t)page;
+	*step = "MSHV_GET_VP_STATE (LAPIC)";
+	if (ioctl(vp_fd, MSHV_GET_VP_STATE, &state))
+		goto unmap;
+	if (state.buf_sz == MSHV_HV_PAGE_SIZE)
+		return page;
+	*step = "checking LAPIC state buffer size";
+	errno = EPROTO;
+unmap:
+	saved_errno = errno;
+	munmap(page, MSHV_HV_PAGE_SIZE);
+	errno = saved_errno;
+	return MAP_FAILED;
+}
+
+/*
+ * Extend real-mode setup for an xAPIC-only partition, using the end of the
+ * control page as the stack. Report the failing operation through step.
+ */
+int mshv_test_vp_setup_interrupts(int vp_fd, __u64 ivt_gpa, __u32 *apic_id,
+				 const char **step)
+{
+	struct hv_register_assoc initial = {
+		.name = MSHV_TEST_REG_APIC_BASE,
+	};
+	struct hv_register_assoc regs[] = {
+		{ .name = MSHV_TEST_REG_APIC_BASE },
+		{ .name = MSHV_TEST_REG_CR8 },
+		{ .name = MSHV_TEST_REG_RSP, .value.reg64 = MSHV_HV_PAGE_SIZE },
+		{
+			.name = MSHV_TEST_REG_IDTR,
+			.value.table = {
+				.base = ivt_gpa,
+				.limit = MSHV_TEST_IVT_ENTRIES *
+					 sizeof(struct mshv_test_ivt_entry) - 1,
+			},
+		},
+	};
+	struct mshv_vp_registers args = {
+		.count = 1,
+		.regs = &initial,
+	};
+	struct mshv_get_set_vp_state state = {
+		.type = MSHV_VP_STATE_LAPIC,
+		.buf_sz = MSHV_HV_PAGE_SIZE,
+	};
+	struct mshv_test_lapic_state *lapic;
+	int ret, saved_errno;
+
+	*step = "checking IVT address";
+	if (ivt_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
+	    ivt_gpa % MSHV_HV_PAGE_SIZE) {
+		errno = EINVAL;
+		return -1;
+	}
+	*step = "MSHV_GET_VP_REGISTERS (APIC base)";
+	if (ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args))
+		return -1;
+	regs[0].value.reg64 = initial.value.reg64 | MSHV_TEST_APIC_BASE_ENABLE;
+	args.count = ARRAY_SIZE(regs);
+	args.regs = regs;
+	*step = "MSHV_SET_VP_REGISTERS (APIC base, CR8, RSP, IDTR)";
+	if (ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args))
+		return -1;
+
+	lapic = mshv_test_vp_map_lapic(vp_fd, step);
+	if (lapic == MAP_FAILED)
+		return -1;
+	*apic_id = lapic->apic_id >> MSHV_TEST_XAPIC_ID_SHIFT;
+	lapic->apic_spurious |= MSHV_TEST_APIC_SOFTWARE_ENABLE |
+			       MSHV_TEST_APIC_SPURIOUS_VECTOR;
+	state.buf_ptr = (uintptr_t)lapic;
+	*step = "MSHV_SET_VP_STATE (LAPIC)";
+	ret = ioctl(vp_fd, MSHV_SET_VP_STATE, &state);
+	saved_errno = errno;
+	munmap(lapic, MSHV_HV_PAGE_SIZE);
+	errno = saved_errno;
+	return ret;
+}
+
+/*
+ * Retrieve the current interrupt state of the specified virtual processor.
+ * The state is returned in the provided mshv_test_interrupt_state structure.
+ * Report the failing operation through step.
+ */
+int mshv_test_vp_get_interrupt_state(int vp_fd, struct mshv_test_interrupt_state *state,
+				    const char **step)
+{
+	struct hv_register_assoc pending = {
+		.name = MSHV_TEST_REG_PENDING_INTERRUPTION,
+	};
+	struct mshv_vp_registers args = {
+		.count = 1,
+		.regs = &pending,
+	};
+	struct mshv_test_lapic_state *lapic;
+
+	*step = "MSHV_GET_VP_REGISTERS (pending interruption)";
+	if (ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args))
+		return -1;
+	lapic = mshv_test_vp_map_lapic(vp_fd, step);
+	if (lapic == MAP_FAILED)
+		return -1;
+	state->pending = pending.value.reg64;
+	memcpy(state->irr, lapic->apic_irr, sizeof(state->irr));
+	memcpy(state->isr, lapic->apic_isr, sizeof(state->isr));
+	*step = "unmapping LAPIC state buffer";
+	return munmap(lapic, MSHV_HV_PAGE_SIZE);
+}
+
 int mshv_test_vp_destroy(struct mshv_test_vp *vp)
 {
 	struct mshv_user_mem_region mem = {
@@ -191,7 +316,8 @@ int mshv_test_vp_init(struct mshv_test_vp *vp,
 		.vm = vm, .fd = -1, .control = MAP_FAILED,
 		.control_gpa = control_gpa,
 	};
-	if (control_gpa >= 0x100000 || control_gpa % MSHV_HV_PAGE_SIZE) {
+	if (control_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
+	    control_gpa % MSHV_HV_PAGE_SIZE) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -297,6 +423,26 @@ int mshv_test_vp_run_start(struct mshv_test_runner *runner,
 	return 0;
 }
 
+/* Wait for the VP run loop to start */
+int mshv_test_vp_run_wait(struct mshv_test_runner *runner, unsigned int timeout_ms)
+{
+	int64_t start = mshv_test_now_ms(), now;
+
+	if (start < 0)
+		return -1;
+	while (!__atomic_load_n(&runner->done, __ATOMIC_ACQUIRE)) {
+		now = mshv_test_now_ms();
+		if (now < 0)
+			return -1;
+		if (now - start >= timeout_ms) {
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		usleep(1000);
+	}
+	return 0;
+}
+
 int mshv_test_loop_wait_started(struct mshv_test_runner *runner,
 				unsigned int timeout_ms)
 {
@@ -321,6 +467,7 @@ int mshv_test_loop_wait_started(struct mshv_test_runner *runner,
 	return -1;
 }
 
+/* Stop the VP run loop and join the runner thread, with a timeout. */
 int mshv_test_loop_stop_and_join(struct mshv_test_runner *runner,
 				 unsigned int timeout_ms)
 {

@@ -27,6 +27,9 @@ union hv_partition_complete_isolated_import_data {
 
 #define MSHV_PATH "/dev/mshv"
 
+/* Exclusive upper bound for the tests' real-mode low-memory layout. */
+#define MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT 0x100000ULL
+
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 #endif

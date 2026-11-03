@@ -614,6 +614,33 @@ static inline void mshv_test_expect_io(struct __test_metadata *_metadata,
 	ASSERT_EQ(vp->expected_exits,
 		  __atomic_load_n(&vp->control->exits, __ATOMIC_ACQUIRE));
 }
+/* Expect that the VP has received an interrupt and handled it. */
+static inline void mshv_test_expect_interrupt(struct __test_metadata *_metadata,
+					       struct mshv_test_runner *runner)
+{
+	struct mshv_test_vp *vp = runner->vp;
+	struct mshv_test_interrupt_control *control = (void *)vp->control;
+	struct hv_register_assoc regs[] = {
+		{ .name = MSHV_TEST_REG_RIP },
+		{ .name = MSHV_TEST_REG_CS },
+	};
+	struct mshv_vp_registers args = { .count = ARRAY_SIZE(regs), .regs = regs };
+
+	ASSERT_EQ(0, mshv_test_vp_run_wait(runner, 2000))
+		TH_LOG("waiting for interrupt handler: %s", strerror(errno));
+	ASSERT_EQ(0, mshv_test_loop_stop_and_join(runner, 2000));
+	ASSERT_EQ(0, runner->result)
+		TH_LOG("interrupt RUN failed: %s", strerror(runner->error));
+	mshv_test_expect_io(_metadata, vp, &runner->exit);
+	ASSERT_EQ(0, ioctl(vp->fd, MSHV_GET_VP_REGISTERS, &args));
+	EXPECT_EQ((__u64)(mshv_guest_interrupt_exit - mshv_guest_interrupt_start),
+		  regs[0].value.reg64);
+	EXPECT_EQ((__u64)MSHV_TEST_CODE_GPA, regs[1].value.segment.base);
+	EXPECT_EQ(1U, control->loop.started);
+	EXPECT_EQ(1U, control->count);
+	EXPECT_EQ((__u32)MSHV_TEST_INTERRUPT_VECTOR, control->vector)
+		TH_LOG("unexpected handler marker %#x", control->vector);
+}
 
 /* Load the guest program into the VM and install I/O intercepts. */
 static inline void scrub_load_program(struct __test_metadata *_metadata,
