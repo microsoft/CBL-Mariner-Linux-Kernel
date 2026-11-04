@@ -538,6 +538,7 @@ struct hv_pcibus_device {
 	struct pci_bus *pci_bus;
 	spinlock_t config_lock;	/* Avoid two threads writing index page */
 	spinlock_t device_list_lock;	/* Protect lists below */
+	raw_spinlock_t retarget_lock;	/* Serialize root-partition IRQ routes */
 	void __iomem *cfg_addr;
 
 	struct list_head children;
@@ -775,6 +776,10 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 		struct hv_msi_int_entry *ie = data->chip_data;
 		unsigned int vec = hv_msi_get_int_vector(data);
 		struct irq_data *msi_data = NULL;
+		struct hv_pcibus_device *hbus;
+		struct msi_desc *msi_desc;
+		struct pci_dev *pdev;
+		unsigned long flags;
 		unsigned int cpu;
 
 		/*
@@ -791,6 +796,18 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 		if (ie->hv_entry.source && ie->mapped_cpu == cpu &&
 		    ie->mapped_vector == vec)
 			return;
+
+		msi_desc = irq_data_get_msi_desc(data);
+		pdev = msi_desc_to_pci_dev(msi_desc);
+		hbus = container_of(pdev->bus->sysdata,
+				    struct hv_pcibus_device, sysdata);
+
+		/*
+		 * All interrupts on this PCI bus share the same VMBus channel.
+		 * Serialize the delete/create/map transaction so concurrent
+		 * deferred moves cannot interleave channel operations.
+		 */
+		raw_spin_lock_irqsave(&hbus->retarget_lock, flags);
 
 		if (ie->mapped_vector &&
 		    (ie->mapped_cpu != cpu || ie->mapped_vector != vec)) {
@@ -832,6 +849,7 @@ static void hv_arch_irq_unmask(struct irq_data *data)
 unmask:
 		if (msi_data)
 			pci_msi_unmask_irq(msi_data);
+		raw_spin_unlock_irqrestore(&hbus->retarget_lock, flags);
 	} else {
 		hv_irq_retarget_interrupt(data);
 	}
@@ -4105,6 +4123,7 @@ static int hv_pci_probe(struct hv_device *hdev,
 	INIT_LIST_HEAD(&hbus->dr_list);
 	spin_lock_init(&hbus->config_lock);
 	spin_lock_init(&hbus->device_list_lock);
+	raw_spin_lock_init(&hbus->retarget_lock);
 	hbus->wq = alloc_ordered_workqueue("hv_pci_%x", 0,
 					   hbus->bridge->domain_nr);
 	if (!hbus->wq) {
