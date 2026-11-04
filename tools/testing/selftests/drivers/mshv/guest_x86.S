@@ -77,6 +77,46 @@ mshv_guest_interrupt_exit:
 mshv_guest_interrupt_end:
 	check_guest_size mshv_guest_interrupt_start, mshv_guest_interrupt_end
 
+	/*
+	 * DS points at the control page; the adjacent MMIO page stays unmapped.
+	 * Use ModRM stores: the Hyper-V doorbell fast path may reject moffs stores.
+	 */
+	.global mshv_guest_ioeventfd_start, mshv_guest_ioeventfd_end
+	.global mshv_guest_ioeventfd_write8, mshv_guest_ioeventfd_store8
+	.global mshv_guest_ioeventfd_write16, mshv_guest_ioeventfd_store16
+	.global mshv_guest_ioeventfd_write32, mshv_guest_ioeventfd_store32
+	.global mshv_guest_ioeventfd_exit
+mshv_guest_ioeventfd_start:
+mshv_guest_ioeventfd_write8:
+	movl $1, %ds:MSHV_TEST_LOOP_STARTED
+	movw $MSHV_TEST_IOEVENTFD_OFFSET, %bx
+	movb %ds:MSHV_TEST_IOEVENTFD_VALUE, %al
+mshv_guest_ioeventfd_store8:
+	movb %al, (%bx)
+	jmp 1f
+mshv_guest_ioeventfd_write16:
+	movl $1, %ds:MSHV_TEST_LOOP_STARTED
+	movw $MSHV_TEST_IOEVENTFD_OFFSET, %bx
+	movw %ds:MSHV_TEST_IOEVENTFD_VALUE, %ax
+mshv_guest_ioeventfd_store16:
+	movw %ax, (%bx)
+	jmp 1f
+mshv_guest_ioeventfd_write32:
+	movl $1, %ds:MSHV_TEST_LOOP_STARTED
+	movw $MSHV_TEST_IOEVENTFD_OFFSET, %bx
+	movl %ds:MSHV_TEST_IOEVENTFD_VALUE, %eax
+mshv_guest_ioeventfd_store32:
+	movl %eax, (%bx)
+1:
+	incl %ds:MSHV_TEST_LOOP_EXITS
+	movb $MSHV_TEST_IO_VALUE, %al
+mshv_guest_ioeventfd_exit:
+	outb %al, $MSHV_TEST_IO_PORT
+2:
+	jmp 2b
+mshv_guest_ioeventfd_end:
+	check_guest_size mshv_guest_ioeventfd_start, mshv_guest_ioeventfd_end
+
 	/* Real-mode COW guest: CS base 0x1000, DS base 0. */
 	.global mshv_guest_cow_start, mshv_guest_cow_write, mshv_guest_cow_end
 mshv_guest_cow_start:

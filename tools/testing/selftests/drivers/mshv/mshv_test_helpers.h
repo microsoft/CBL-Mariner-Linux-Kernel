@@ -4,8 +4,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../kselftest_harness.h"
@@ -15,6 +17,7 @@
 #define MSHV_TEST_POISON_BYTE_ALT	0x5a
 #define MSHV_TEST_POISON_U32	0xa5a5a5a5U
 #define MSHV_TEST_POISON_U32_ALT	0x5a5a5a5aU
+#define MSHV_TEST_IOEVENTFD_TIMEOUT_MS	2000
 
 /* On a recorded skip, the caller must also return from fixture setup. */
 static inline bool mshv_test_open_device(struct __test_metadata *_metadata,
@@ -640,6 +643,101 @@ static inline void mshv_test_expect_interrupt(struct __test_metadata *_metadata,
 	EXPECT_EQ(1U, control->count);
 	EXPECT_EQ((__u32)MSHV_TEST_INTERRUPT_VECTOR, control->vector)
 		TH_LOG("unexpected handler marker %#x", control->vector);
+}
+
+static inline void ioeventfd_run_guest(struct __test_metadata *_metadata,
+				       struct mshv_test_runner *runner,
+				       const unsigned char *entry)
+{
+	struct mshv_test_vp *vp = runner->vp;
+	struct mshv_test_ioeventfd_control *control = (void *)vp->control;
+	const __u32 value = control->value;
+	const size_t rip = entry - mshv_guest_ioeventfd_start;
+
+	ASSERT_EQ(0, mshv_test_vp_set_entry(vp->fd, MSHV_TEST_CODE_GPA + rip));
+	ASSERT_EQ(0, mshv_test_vp_run_start(runner, vp));
+	ASSERT_EQ(0, mshv_test_vp_run_wait_done(runner, MSHV_TEST_IOEVENTFD_TIMEOUT_MS))
+		TH_LOG("waiting for IOEVENTFD guest at RIP %#zx: %s", rip, strerror(errno));
+	ASSERT_EQ(0, mshv_test_loop_stop_and_join(runner, MSHV_TEST_IOEVENTFD_TIMEOUT_MS));
+	ASSERT_EQ(0, runner->result)
+		TH_LOG("IOEVENTFD RUN failed: %s", strerror(runner->error));
+	EXPECT_EQ(1U, control->loop.started);
+	EXPECT_EQ(value, control->value);
+}
+
+static inline void ioeventfd_expect_completion(struct __test_metadata *_metadata,
+					       struct mshv_test_runner *runner)
+{
+	struct hv_register_assoc regs[] = {
+		{ .name = MSHV_TEST_REG_RIP },
+		{ .name = MSHV_TEST_REG_CS },
+	};
+	struct mshv_vp_registers args = { .count = ARRAY_SIZE(regs), .regs = regs };
+
+	mshv_test_expect_io(_metadata, runner->vp, &runner->exit);
+	ASSERT_EQ(0, ioctl(runner->vp->fd, MSHV_GET_VP_REGISTERS, &args));
+	EXPECT_EQ((__u64)(mshv_guest_ioeventfd_exit - mshv_guest_ioeventfd_start),
+		  regs[0].value.reg64);
+	EXPECT_EQ((__u64)MSHV_TEST_CODE_GPA, regs[1].value.segment.base);
+}
+
+static inline void ioeventfd_expect_fault(struct __test_metadata *_metadata,
+					  struct mshv_test_runner *runner,
+					  const unsigned char *store)
+{
+	struct mshv_test_memory_exit memory;
+
+	memcpy(&memory, runner->exit.msg_buf, sizeof(memory));
+	ASSERT_EQ(MSHV_TEST_UNMAPPED_GPA, memory.message_type) {
+		TH_LOG("expected an unmapped IOEVENTFD write");
+		mshv_test_log_exit(_metadata, &runner->exit);
+	}
+	ASSERT_GE(memory.payload_size, sizeof(memory.payload));
+	EXPECT_EQ(0U, memory.payload.vp_index);
+	EXPECT_EQ(MSHV_TEST_ACCESS_WRITE, memory.payload.access_type);
+	EXPECT_EQ((__u64)MSHV_TEST_IOEVENTFD_GPA, memory.payload.gpa);
+	EXPECT_EQ((__u64)MSHV_TEST_CODE_GPA, memory.payload.cs.base);
+	EXPECT_EQ((__u64)(store - mshv_guest_ioeventfd_start), memory.payload.rip);
+	EXPECT_EQ(runner->vp->expected_exits, runner->vp->control->exits);
+}
+
+static inline void ioeventfd_expect_notification(struct __test_metadata *_metadata,
+						 int fd, bool signaled)
+{
+	struct pollfd event = { .fd = fd, .events = POLLIN };
+	struct timespec start, now;
+	int timeout = MSHV_TEST_IOEVENTFD_TIMEOUT_MS;
+	int64_t elapsed_ms;
+	__u64 value;
+	int ret;
+
+	ASSERT_EQ(0, clock_gettime(CLOCK_MONOTONIC, &start));
+	for (;;) {
+		ret = poll(&event, 1, timeout);
+		if (ret >= 0)
+			break;
+		ASSERT_EQ(EINTR, errno)
+			TH_LOG("polling IOEVENTFD: %s", strerror(errno));
+		ASSERT_EQ(0, clock_gettime(CLOCK_MONOTONIC, &now));
+		elapsed_ms = (now.tv_sec - start.tv_sec) * 1000LL +
+			     (now.tv_nsec - start.tv_nsec) / 1000000;
+		if (elapsed_ms >= MSHV_TEST_IOEVENTFD_TIMEOUT_MS) {
+			ret = 0;
+			event.revents = 0;
+			break;
+		}
+		timeout = MSHV_TEST_IOEVENTFD_TIMEOUT_MS - elapsed_ms;
+	}
+	ASSERT_EQ(signaled ? 1 : 0, ret)
+		TH_LOG("IOEVENTFD notification %s", signaled ? "missing" : "unexpected");
+	ASSERT_EQ(signaled ? POLLIN : 0, event.revents);
+	if (signaled) {
+		ASSERT_EQ((ssize_t)sizeof(value), read(fd, &value, sizeof(value)));
+		EXPECT_EQ(1ULL, value);
+	}
+	errno = 0;
+	EXPECT_EQ(-1, read(fd, &value, sizeof(value)));
+	EXPECT_EQ(EAGAIN, errno);
 }
 
 /* Load the guest program into the VM and install I/O intercepts. */

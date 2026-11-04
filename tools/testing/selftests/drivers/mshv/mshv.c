@@ -1355,6 +1355,259 @@ TEST_F_TIMEOUT(mshv_cpuid, register_intercept_readonly_input, 20)
 	cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected);
 }
 
+#define MSHV_TEST_IOEVENTFD_WRITE_VALUE	0x12345678U
+
+FIXTURE(mshv_ioeventfd) {
+	int fd;
+	bool assigned;
+	struct mshv_user_ioeventfd request;
+	struct mshv_test_vm vm;
+	struct mshv_test_vp vp;
+	struct mshv_test_runner runner;
+	struct mshv_test_ioeventfd_control *control;
+};
+
+FIXTURE_SETUP(mshv_ioeventfd)
+{
+	const struct mshv_test_program program = {
+		.start = mshv_guest_ioeventfd_start,
+		.size = mshv_guest_ioeventfd_end - mshv_guest_ioeventfd_start,
+	};
+
+	self->fd = -1;
+	self->assigned = false;
+	self->request = (struct mshv_user_ioeventfd) {
+		.addr = MSHV_TEST_IOEVENTFD_GPA,
+		.len = 4,
+		.fd = -1,
+	};
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	self->vp.fd = -1;
+	self->vp.control = MAP_FAILED;
+	if (!mshv_test_open_device(_metadata, &self->fd, true))
+		return;
+	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
+	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp, &self->vm, 0,
+				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+	self->runner.vp = &self->vp;
+	self->control = (void *)self->vp.control;
+	self->control->value = MSHV_TEST_IOEVENTFD_WRITE_VALUE;
+	self->request.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(self->request.fd, 0);
+}
+
+FIXTURE_TEARDOWN(mshv_ioeventfd)
+{
+	struct mshv_user_ioeventfd request = self->request;
+
+	_metadata->trigger = 0;
+	if (mshv_test_loop_stop_and_join(&self->runner, MSHV_TEST_IOEVENTFD_TIMEOUT_MS)) {
+		TH_LOG("cannot join IOEVENTFD RUN worker: %s", strerror(errno));
+		_exit(KSFT_FAIL);
+	}
+	if (self->assigned) {
+		request.flags |= 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &request))
+			TH_LOG("deassigning IOEVENTFD: %s", strerror(errno));
+	}
+	if (self->request.fd >= 0)
+		EXPECT_EQ(0, close(self->request.fd));
+	EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp));
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * With an unmapped MMIO target and a dword IOEVENTFD without DATAMATCH,
+ * a nonzero guest store must complete and signal once despite datamatch=0.
+ * The registration request and guest input value must stay unchanged.
+ */
+TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_delivery, 20)
+{
+	const struct mshv_user_ioeventfd original = self->request;
+	int ret;
+
+	/* Hook up the IOEVENTFD for the guest. This register the MMIO target with the eventfd */
+	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "IOEVENTFD doorbells are unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("assigning IOEVENTFD: %s", strerror(errno));
+	self->assigned = true;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	/* Run the guest code that performs the IOEVENTFD write on MMIO */
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
+	/* Verify that the guest completed the IOEVENTFD write and that the eventfd was signaled */
+	ioeventfd_expect_completion(_metadata, &self->runner);
+	ioeventfd_expect_notification(_metadata, self->request.fd, true);
+}
+
+/*
+ * With an unmapped MMIO target and a dword DATAMATCH registration, the
+ * matching guest store must complete and signal exactly once, without
+ * changing the registration request or the guest input value.
+ */
+TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_datamatch_delivery, 20)
+{
+	struct mshv_user_ioeventfd original;
+	int ret;
+
+	self->request.flags = 1U << MSHV_IOEVENTFD_BIT_DATAMATCH;
+	self->request.datamatch = self->control->value;
+	original = self->request;
+	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "IOEVENTFD doorbells are unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("assigning matching IOEVENTFD: %s", strerror(errno));
+	self->assigned = true;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
+	ioeventfd_expect_completion(_metadata, &self->runner);
+	ioeventfd_expect_notification(_metadata, self->request.fd, true);
+}
+
+/*
+ * With an unmapped MMIO target and a dword DATAMATCH registration, a store
+ * differing by one data bit must exit at the unmapped write rather than
+ * complete. No eventfd notification may arrive during the bounded check.
+ * A subsequent matching store must complete and signal, proving that the
+ * negative result was value filtering rather than an unsupported store.
+ */
+TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_datamatch_mismatch, 20)
+{
+	struct mshv_user_ioeventfd original;
+	int ret;
+
+	self->request.flags = 1U << MSHV_IOEVENTFD_BIT_DATAMATCH;
+	self->request.datamatch = self->control->value ^ 1U;
+	original = self->request;
+	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "IOEVENTFD doorbells are unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("assigning nonmatching IOEVENTFD: %s", strerror(errno));
+	self->assigned = true;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
+	ioeventfd_expect_fault(_metadata, &self->runner, mshv_guest_ioeventfd_store32);
+	ioeventfd_expect_notification(_metadata, self->request.fd, false);
+
+	self->control->value = self->request.datamatch;
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
+	ioeventfd_expect_completion(_metadata, &self->runner);
+	ioeventfd_expect_notification(_metadata, self->request.fd, true);
+}
+
+/*
+ * With an unmapped MMIO target and a len=0 wildcard registration, a byte
+ * store must complete and produce one eventfd notification, leaving the
+ * registration request and guest input value unchanged.
+ */
+TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_any_length_byte, 20)
+{
+	struct mshv_user_ioeventfd original;
+	int ret;
+
+	self->request.len = 0;
+	original = self->request;
+	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "IOEVENTFD doorbells are unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("assigning any-length IOEVENTFD: %s", strerror(errno));
+	self->assigned = true;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write8);
+	ioeventfd_expect_completion(_metadata, &self->runner);
+	ioeventfd_expect_notification(_metadata, self->request.fd, true);
+}
+
+/*
+ * With an unmapped MMIO target and a len=0 wildcard registration, a word
+ * store must complete and produce one eventfd notification, leaving the
+ * registration request and guest input value unchanged.
+ */
+TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_any_length_word, 20)
+{
+	struct mshv_user_ioeventfd original;
+	int ret;
+
+	self->request.len = 0;
+	original = self->request;
+	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "IOEVENTFD doorbells are unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("assigning any-length IOEVENTFD: %s", strerror(errno));
+	self->assigned = true;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write16);
+	ioeventfd_expect_completion(_metadata, &self->runner);
+	ioeventfd_expect_notification(_metadata, self->request.fd, true);
+}
+
+/*
+ * With an unmapped MMIO target and a len=0 wildcard registration, a dword
+ * store must complete and produce one eventfd notification, leaving the
+ * registration request and guest input value unchanged.
+ */
+TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_any_length_dword, 20)
+{
+	struct mshv_user_ioeventfd original;
+	int ret;
+
+	self->request.len = 0;
+	original = self->request;
+	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "IOEVENTFD doorbells are unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("assigning any-length IOEVENTFD: %s", strerror(errno));
+	self->assigned = true;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
+	ioeventfd_expect_completion(_metadata, &self->runner);
+	ioeventfd_expect_notification(_metadata, self->request.fd, true);
+}
+
+/*
+ * After a guest store has completed and its notification has been drained,
+ * deassigning the IOEVENTFD with the VP stopped must restore an unmapped
+ * write exit. Repeating the store must not advance the completion counter
+ * or produce a notification during the bounded check.
+ */
+TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_deassign_stops_delivery, 20)
+{
+	struct mshv_user_ioeventfd original = self->request;
+	int ret;
+
+	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
+	if (ret < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "IOEVENTFD doorbells are unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("assigning IOEVENTFD: %s", strerror(errno));
+	self->assigned = true;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
+	ioeventfd_expect_completion(_metadata, &self->runner);
+	ioeventfd_expect_notification(_metadata, self->request.fd, true);
+
+	self->request.flags |= 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
+	original = self->request;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request))
+		TH_LOG("deassigning IOEVENTFD: %s", strerror(errno));
+	self->assigned = false;
+	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
+	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
+	ioeventfd_expect_fault(_metadata, &self->runner, mshv_guest_ioeventfd_store32);
+	ioeventfd_expect_notification(_metadata, self->request.fd, false);
+}
+
 #define MSHV_TEST_MSI_ADDRESS_BASE	0xfee00000U
 #define MSHV_TEST_MSI_DEST_SHIFT		12
 #define MSHV_TEST_IRQFD_GSI		1
