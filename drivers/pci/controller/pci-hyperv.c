@@ -44,6 +44,7 @@
 #include <linux/delay.h>
 #include <linux/semaphore.h>
 #include <linux/irq.h>
+#include <linux/interrupt.h>
 #include <linux/irqchip/irq-msi-lib.h>
 #include <linux/msi.h>
 #include <linux/hyperv.h>
@@ -2322,6 +2323,32 @@ return_null_message:
 	msg->address_hi = 0;
 	msg->address_lo = 0;
 	msg->data = 0;
+}
+
+static int hv_irq_set_affinity(struct irq_data *data,
+			       const struct cpumask *dest, bool force)
+{
+	if (hv_root_partition() && in_hardirq()) {
+		struct msi_desc *msi_desc = irq_data_get_msi_desc(data);
+		struct pci_dev *pdev = msi_desc_to_pci_dev(msi_desc);
+		struct hv_pcibus_device *hbus;
+		struct vmbus_channel *channel;
+
+		hbus = container_of(pdev->bus->sysdata,
+				    struct hv_pcibus_device, sysdata);
+		channel = hbus->hdev->channel;
+
+		/*
+		 * A deferred affinity move can interrupt the vPCI callback
+		 * tasklet and then enter hv_compose_msi_msg(), which waits for
+		 * that same tasklet to stop. Retry the move on a later
+		 * interrupt after the tasklet has completed.
+		 */
+		if (test_bit(TASKLET_STATE_RUN, &channel->callback_event.state))
+			return -EBUSY;
+	}
+
+	return irq_chip_set_affinity_parent(data, dest, force);
 }
 
 static bool hv_pcie_init_dev_msi_info(struct device *dev, struct irq_domain *domain,
