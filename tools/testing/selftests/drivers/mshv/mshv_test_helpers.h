@@ -626,7 +626,7 @@ static inline void mshv_test_expect_interrupt(struct __test_metadata *_metadata,
 	};
 	struct mshv_vp_registers args = { .count = ARRAY_SIZE(regs), .regs = regs };
 
-	ASSERT_EQ(0, mshv_test_vp_run_wait(runner, 2000))
+	ASSERT_EQ(0, mshv_test_vp_run_wait_done(runner, 2000))
 		TH_LOG("waiting for interrupt handler: %s", strerror(errno));
 	ASSERT_EQ(0, mshv_test_loop_stop_and_join(runner, 2000));
 	ASSERT_EQ(0, runner->result)

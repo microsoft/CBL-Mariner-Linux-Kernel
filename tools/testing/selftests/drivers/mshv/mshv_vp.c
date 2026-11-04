@@ -9,23 +9,37 @@
 #include "mshv_vp.h"
 
 #if defined(__x86_64__)
+#define MSHV_TEST_CR0_REAL_MODE		0x60000010
+#define MSHV_TEST_CR0_PAGING32		0x80010011
+#define MSHV_TEST_RFLAGS_RESERVED		(1U << 1)
+#define MSHV_TEST_CODE16_ATTRIBUTES	0x9b
+#define MSHV_TEST_DATA16_ATTRIBUTES	0x93
+#define MSHV_TEST_CODE32_ATTRIBUTES	0xc09b
+#define MSHV_TEST_DATA32_ATTRIBUTES	0xc093
+#define MSHV_TEST_CS_SELECTOR32		8
+#define MSHV_TEST_DS_SELECTOR32		16
+
+static struct mshv_test_segment mshv_test_real_mode_cs(__u64 entry_gpa)
+{
+	__u64 base = entry_gpa & ~(MSHV_HV_PAGE_SIZE - 1ULL);
+
+	return (struct mshv_test_segment) {
+		.base = base,
+		.limit = UINT16_MAX,
+		.selector = base >> 4,
+		.attributes = MSHV_TEST_CODE16_ATTRIBUTES,
+	};
+}
+
 int mshv_test_vp_set_entry(int vp_fd, __u64 entry_gpa)
 {
+	const struct mshv_test_segment code = mshv_test_real_mode_cs(entry_gpa);
 	struct hv_register_assoc regs[] = {
 		{
 			.name = MSHV_TEST_REG_RIP,
-			.value.reg64 = entry_gpa & (MSHV_HV_PAGE_SIZE - 1),
+			.value.reg64 = entry_gpa - code.base,
 		},
-		{
-			.name = MSHV_TEST_REG_CS,
-			.value.segment = {
-				.base = entry_gpa & ~(MSHV_HV_PAGE_SIZE - 1ULL),
-				.limit = 0xffff,
-				.selector = (entry_gpa &
-					     ~(MSHV_HV_PAGE_SIZE - 1ULL)) >> 4,
-				.attributes = 0x9b,
-			},
-		},
+		{ .name = MSHV_TEST_REG_CS, .value.segment = code },
 	};
 	struct mshv_vp_registers args = {
 		.count = ARRAY_SIZE(regs),
@@ -41,31 +55,29 @@ int mshv_test_vp_set_entry(int vp_fd, __u64 entry_gpa)
 
 int mshv_test_vp_setup(int vp_fd, __u64 entry_gpa, __u64 data_gpa)
 {
+	const struct mshv_test_segment code = mshv_test_real_mode_cs(entry_gpa);
+	const struct mshv_test_segment data = {
+		.base = data_gpa,
+		.limit = UINT16_MAX,
+		.selector = data_gpa >> 4,
+		.attributes = MSHV_TEST_DATA16_ATTRIBUTES,
+	};
 	struct hv_register_assoc regs[] = {
-		{ .name = MSHV_TEST_REG_CR0, .value.reg64 = 0x60000010 },
+		{ .name = MSHV_TEST_REG_CR0, .value.reg64 = MSHV_TEST_CR0_REAL_MODE },
 		{ .name = MSHV_TEST_REG_CR3 },
 		{ .name = MSHV_TEST_REG_CR4 },
 		{ .name = MSHV_TEST_REG_EFER },
-		{ .name = MSHV_TEST_REG_RFLAGS, .value.reg64 = 2 },
+		{ .name = MSHV_TEST_REG_RFLAGS, .value.reg64 = MSHV_TEST_RFLAGS_RESERVED },
 		{
 			.name = MSHV_TEST_REG_RIP,
-			.value.reg64 = entry_gpa & (MSHV_HV_PAGE_SIZE - 1),
+			.value.reg64 = entry_gpa - code.base,
 		},
-		{
-			.name = MSHV_TEST_REG_CS,
-			.value.segment = {
-				.base = entry_gpa & ~(MSHV_HV_PAGE_SIZE - 1ULL),
-				.limit = 0xffff,
-				.selector = (entry_gpa &
-					     ~(MSHV_HV_PAGE_SIZE - 1ULL)) >> 4,
-				.attributes = 0x9b,
-			},
-		},
-		{ .name = MSHV_TEST_REG_ES },
-		{ .name = MSHV_TEST_REG_SS },
-		{ .name = MSHV_TEST_REG_DS },
-		{ .name = MSHV_TEST_REG_FS },
-		{ .name = MSHV_TEST_REG_GS },
+		{ .name = MSHV_TEST_REG_CS, .value.segment = code },
+		{ .name = MSHV_TEST_REG_ES, .value.segment = data },
+		{ .name = MSHV_TEST_REG_SS, .value.segment = data },
+		{ .name = MSHV_TEST_REG_DS, .value.segment = data },
+		{ .name = MSHV_TEST_REG_FS, .value.segment = data },
+		{ .name = MSHV_TEST_REG_GS, .value.segment = data },
 		/* Non-bootstrap VPs must also leave startup suspend. */
 		{ .name = MSHV_TEST_REG_INTERNAL_ACTIVITY_STATE },
 	};
@@ -73,18 +85,6 @@ int mshv_test_vp_setup(int vp_fd, __u64 entry_gpa, __u64 data_gpa)
 		.count = ARRAY_SIZE(regs),
 		.regs = regs,
 	};
-	size_t i;
-
-	for (i = 0; i < ARRAY_SIZE(regs); i++) {
-		if (regs[i].name < MSHV_TEST_REG_ES ||
-		    regs[i].name > MSHV_TEST_REG_GS ||
-		    regs[i].name == MSHV_TEST_REG_CS)
-			continue;
-		regs[i].value.segment.base = data_gpa;
-		regs[i].value.segment.limit = 0xffff;
-		regs[i].value.segment.selector = data_gpa >> 4;
-		regs[i].value.segment.attributes = 0x93;
-	}
 
 	if (entry_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
 	    data_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
@@ -102,53 +102,48 @@ int mshv_test_vp_setup(int vp_fd, __u64 entry_gpa, __u64 data_gpa)
  */
 int mshv_test_vp_setup_paging32(int vp_fd, __u64 page_directory_gpa)
 {
+	const struct mshv_test_segment data = {
+		.limit = UINT32_MAX,
+		.selector = MSHV_TEST_DS_SELECTOR32,
+		.attributes = MSHV_TEST_DATA32_ATTRIBUTES,
+	};
 	struct hv_register_assoc regs[] = {
 		/* Paging, supervisor write protection, and protected mode. */
-		{ .name = MSHV_TEST_REG_CR0, .value.reg64 = 0x80010011 },
+		{ .name = MSHV_TEST_REG_CR0, .value.reg64 = MSHV_TEST_CR0_PAGING32 },
 		{ .name = MSHV_TEST_REG_CR3, .value.reg64 = page_directory_gpa },
 		{ .name = MSHV_TEST_REG_CR4 },
 		{ .name = MSHV_TEST_REG_EFER },
-		{ .name = MSHV_TEST_REG_RFLAGS, .value.reg64 = 2 },
+		{ .name = MSHV_TEST_REG_RFLAGS, .value.reg64 = MSHV_TEST_RFLAGS_RESERVED },
 		{ .name = MSHV_TEST_REG_RIP },
 		{
 			.name = MSHV_TEST_REG_CS,
 			.value.segment = {
 				.limit = UINT32_MAX,
-				.selector = 8,
-				.attributes = 0xc09b,
+				.selector = MSHV_TEST_CS_SELECTOR32,
+				.attributes = MSHV_TEST_CODE32_ATTRIBUTES,
 			},
 		},
-		{ .name = MSHV_TEST_REG_ES },
-		{ .name = MSHV_TEST_REG_SS },
-		{ .name = MSHV_TEST_REG_DS },
-		{ .name = MSHV_TEST_REG_FS },
-		{ .name = MSHV_TEST_REG_GS },
+		{ .name = MSHV_TEST_REG_ES, .value.segment = data },
+		{ .name = MSHV_TEST_REG_SS, .value.segment = data },
+		{ .name = MSHV_TEST_REG_DS, .value.segment = data },
+		{ .name = MSHV_TEST_REG_FS, .value.segment = data },
+		{ .name = MSHV_TEST_REG_GS, .value.segment = data },
 		{ .name = MSHV_TEST_REG_INTERNAL_ACTIVITY_STATE },
 	};
 	struct mshv_vp_registers args = {
 		.count = ARRAY_SIZE(regs),
 		.regs = regs,
 	};
-	size_t i;
 
 	if (page_directory_gpa > UINT32_MAX ||
 	    page_directory_gpa % MSHV_HV_PAGE_SIZE) {
 		errno = EINVAL;
 		return -1;
 	}
-	for (i = 0; i < ARRAY_SIZE(regs); i++) {
-		if (regs[i].name < MSHV_TEST_REG_ES ||
-		    regs[i].name > MSHV_TEST_REG_GS ||
-		    regs[i].name == MSHV_TEST_REG_CS)
-			continue;
-		regs[i].value.segment.limit = UINT32_MAX;
-		regs[i].value.segment.selector = 16;
-		regs[i].value.segment.attributes = 0xc093;
-	}
 	return ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args);
 }
 
-static void *mshv_test_vp_map_lapic(int vp_fd, const char **step)
+static void *mshv_test_vp_load_lapic_state(int vp_fd, const char **step)
 {
 	struct mshv_get_set_vp_state state = {
 		.type = MSHV_VP_STATE_LAPIC,
@@ -227,7 +222,7 @@ int mshv_test_vp_setup_interrupts(int vp_fd, __u64 ivt_gpa, __u32 *apic_id,
 	if (ioctl(vp_fd, MSHV_SET_VP_REGISTERS, &args))
 		return -1;
 
-	lapic = mshv_test_vp_map_lapic(vp_fd, step);
+	lapic = mshv_test_vp_load_lapic_state(vp_fd, step);
 	if (lapic == MAP_FAILED)
 		return -1;
 	*apic_id = lapic->apic_id >> MSHV_TEST_XAPIC_ID_SHIFT;
@@ -262,7 +257,7 @@ int mshv_test_vp_get_interrupt_state(int vp_fd, struct mshv_test_interrupt_state
 	*step = "MSHV_GET_VP_REGISTERS (pending interruption)";
 	if (ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args))
 		return -1;
-	lapic = mshv_test_vp_map_lapic(vp_fd, step);
+	lapic = mshv_test_vp_load_lapic_state(vp_fd, step);
 	if (lapic == MAP_FAILED)
 		return -1;
 	state->pending = pending.value.reg64;
@@ -280,18 +275,26 @@ int mshv_test_vp_destroy(struct mshv_test_vp *vp)
 		.userspace_addr = (uintptr_t)vp->control,
 		.flags = 1U << MSHV_SET_MEM_BIT_UNMAP,
 	};
-	int error = 0;
+	int ret, error = 0;
 
-	if (vp->fd >= 0 && close(vp->fd))
-		error = errno;
+	if (vp->fd >= 0) {
+		if (close(vp->fd))
+			error = errno;
+	}
 	vp->fd = -1;
-	if (vp->control_registered &&
-	    ioctl(vp->vm->partition_fd, MSHV_SET_GUEST_MEMORY, &mem) && !error)
-		error = errno;
+
+	if (vp->control_registered) {
+		ret = ioctl(vp->vm->partition_fd, MSHV_SET_GUEST_MEMORY, &mem);
+		if (ret && !error)
+			error = errno;
+	}
 	vp->control_registered = false;
-	if (vp->control != MAP_FAILED &&
-	    munmap(vp->control, MSHV_HV_PAGE_SIZE) && !error)
-		error = errno;
+
+	if (vp->control != MAP_FAILED) {
+		ret = munmap(vp->control, MSHV_HV_PAGE_SIZE);
+		if (ret && !error)
+			error = errno;
+	}
 	vp->control = MAP_FAILED;
 	if (error)
 		errno = error;
@@ -349,7 +352,7 @@ static void mshv_test_run_interrupt(int signal)
 	(void)signal;
 }
 
-/* Signal handler for VP run loop interrupts */
+/* Install the SIGUSR1 handler for the first runner; restore it after the last. */
 static int mshv_test_run_signal(bool acquire)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -432,8 +435,8 @@ int mshv_test_vp_run_start(struct mshv_test_runner *runner,
 	return 0;
 }
 
-/* Wait for the VP run loop to start */
-int mshv_test_vp_run_wait(struct mshv_test_runner *runner, unsigned int timeout_ms)
+/* Wait for the VP RUN worker to finish, without joining it. */
+int mshv_test_vp_run_wait_done(struct mshv_test_runner *runner, unsigned int timeout_ms)
 {
 	int64_t start = mshv_test_now_ms(), now;
 
@@ -476,11 +479,13 @@ int mshv_test_loop_wait_started(struct mshv_test_runner *runner,
 	return -1;
 }
 
-/* Stop the VP run loop and join the runner thread, with a timeout. */
+/* Request guest stop, then interrupt RUN after a grace period and join. */
 int mshv_test_loop_stop_and_join(struct mshv_test_runner *runner,
 				 unsigned int timeout_ms)
 {
-	int64_t start, now;
+	const int64_t signal_after_ms = timeout_ms;
+	const int64_t give_up_after_ms = 2LL * timeout_ms;
+	int64_t start, now, elapsed_ms;
 	int error;
 
 	if (!runner->active)
@@ -493,12 +498,13 @@ int mshv_test_loop_stop_and_join(struct mshv_test_runner *runner,
 		now = mshv_test_now_ms();
 		if (now < 0)
 			return -1;
-		if (now - start >= 2LL * timeout_ms) {
+		elapsed_ms = now - start;
+		if (elapsed_ms >= give_up_after_ms) {
 			errno = ETIMEDOUT;
 			return -1;
 		}
 		/* Repeated signals cover a signal arriving just before RUN. */
-		if (now - start >= timeout_ms)
+		if (elapsed_ms >= signal_after_ms)
 			pthread_kill(runner->thread, SIGUSR1);
 		usleep(1000);
 	}

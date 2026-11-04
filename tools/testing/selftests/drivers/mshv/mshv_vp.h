@@ -289,7 +289,7 @@ int mshv_test_vp_destroy(struct mshv_test_vp *vp);
 int mshv_test_vp_run(int vp_fd, struct mshv_run_vp *exit);
 int mshv_test_vp_run_start(struct mshv_test_runner *runner,
 			   struct mshv_test_vp *vp);
-int mshv_test_vp_run_wait(struct mshv_test_runner *runner, unsigned int timeout_ms);
+int mshv_test_vp_run_wait_done(struct mshv_test_runner *runner, unsigned int timeout_ms);
 int mshv_test_loop_wait_started(struct mshv_test_runner *runner,
 				unsigned int timeout_ms);
 int mshv_test_loop_stop_and_join(struct mshv_test_runner *runner,
