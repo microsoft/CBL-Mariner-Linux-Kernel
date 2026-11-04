@@ -349,6 +349,7 @@ static void mshv_test_run_interrupt(int signal)
 	(void)signal;
 }
 
+/* Signal handler for VP run loop interrupts */
 static int mshv_test_run_signal(bool acquire)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -378,6 +379,10 @@ out:
 	return error ? -1 : 0;
 }
 
+/*
+ * Thread function for running the VP loop.
+ * This function is executed in a separate thread and handles the VP run.
+ */
 static void *mshv_test_run_thread(void *arg)
 {
 	struct mshv_test_runner *runner = arg;
@@ -398,6 +403,10 @@ static void *mshv_test_run_thread(void *arg)
 	return NULL;
 }
 
+/*
+ * Start the VP run loop in a separate thread.
+ * Returns 0 on success, -1 on failure.
+ */
 int mshv_test_vp_run_start(struct mshv_test_runner *runner,
 			   struct mshv_test_vp *vp)
 {

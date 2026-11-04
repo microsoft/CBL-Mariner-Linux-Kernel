@@ -1355,8 +1355,15 @@ TEST_F_TIMEOUT(mshv_cpuid, register_intercept_readonly_input, 20)
 	cpuid_expect_guest_result(_metadata, self->vp_fd, self->control, &expected);
 }
 
+#define MSHV_TEST_MSI_ADDRESS_BASE	0xfee00000U
+#define MSHV_TEST_MSI_DEST_SHIFT		12
+#define MSHV_TEST_IRQFD_GSI		1
+#define MSHV_TEST_IRQFD_STALE_VECTOR	(MSHV_TEST_INTERRUPT_VECTOR + 1)
+
 FIXTURE(mshv_interrupt) {
 	int fd;
+	int event_fd;
+	bool irqfd_assigned;
 	__u32 apic_id;
 	struct mshv_test_vm vm;
 	struct mshv_test_vp vp;
@@ -1378,6 +1385,8 @@ FIXTURE_SETUP(mshv_interrupt)
 	int ret;
 
 	self->fd = -1;
+	self->event_fd = -1;
+	self->irqfd_assigned = false;
 	self->vm.partition_fd = -1;
 	self->vm.code = MAP_FAILED;
 	self->vp.fd = -1;
@@ -1420,11 +1429,22 @@ FIXTURE_SETUP(mshv_interrupt)
 
 FIXTURE_TEARDOWN(mshv_interrupt)
 {
+	struct mshv_user_irqfd irqfd = {
+		.fd = self->event_fd,
+		.gsi = MSHV_TEST_IRQFD_GSI,
+		.flags = 1U << MSHV_IRQFD_BIT_DEASSIGN,
+	};
+
 	_metadata->trigger = 0;
 	if (mshv_test_loop_stop_and_join(&self->runner, 2000)) {
 		TH_LOG("cannot join interrupt RUN worker: %s", strerror(errno));
 		_exit(KSFT_FAIL);
 	}
+	if (self->irqfd_assigned)
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
+			TH_LOG("deassigning interrupt IRQFD: %s", strerror(errno));
+	if (self->event_fd >= 0)
+		EXPECT_EQ(0, close(self->event_fd));
 	EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp));
 	if (self->ivt.registered) {
 		self->ivt.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
@@ -1533,6 +1553,135 @@ TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_readonly_input, 20)
 	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ASSERT_INTERRUPT, self->scratch))
 		TH_LOG("injecting from read-only input: %s", strerror(errno));
 	EXPECT_EQ(0, memcmp(&request, self->scratch, sizeof(request)));
+	mshv_test_expect_interrupt(_metadata, &self->runner);
+}
+
+/*
+ * With an interrupt-ready x86 VP and an assigned fixed-edge physical MSI
+ * route, an eventfd write must reach the expected handler exactly once and
+ * produce the expected I/O exit. Routing and IRQFD requests stay unchanged.
+ */
+TEST_F_TIMEOUT(mshv_interrupt, irqfd_delivery, 20)
+{
+	struct mshv_test_irq_table routing = {
+		.nr = 1,
+		.entries[0] = {
+			.gsi = MSHV_TEST_IRQFD_GSI,
+			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE |
+				      (self->apic_id << MSHV_TEST_MSI_DEST_SHIFT),
+			.data = MSHV_TEST_INTERRUPT_VECTOR,
+		},
+	};
+	const struct mshv_test_irq_table original_routing = routing;
+	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
+	struct mshv_user_irqfd original_irqfd;
+	__u64 value = 1;
+
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("installing IRQFD route to APIC %#x: %s",
+		       self->apic_id, strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	self->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(self->event_fd, 0);
+	/* Assign the eventfd to the IRQFD structure */
+	irqfd.fd = self->event_fd;
+	original_irqfd = irqfd;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
+		TH_LOG("assigning interrupt IRQFD: %s", strerror(errno));
+	self->irqfd_assigned = true;
+	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
+
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	/* Signal the eventfd to trigger the interrupt */
+	ASSERT_EQ((ssize_t)sizeof(value), write(self->event_fd, &value, sizeof(value)))
+		TH_LOG("signaling interrupt IRQFD: %s", strerror(errno));
+	mshv_test_expect_interrupt(_metadata, &self->runner);
+	errno = 0;
+	EXPECT_EQ((ssize_t)-1, read(self->event_fd, &value, sizeof(value)));
+	EXPECT_EQ(EAGAIN, errno);
+}
+
+/*
+ * With a valid MSI route and a running interrupt-ready x86 VP, assigning an
+ * eventfd whose initial count is one must deliver the expected interrupt
+ * without another write. The guest must report one handler and the I/O exit.
+ */
+TEST_F_TIMEOUT(mshv_interrupt, irqfd_pending_delivery, 20)
+{
+	struct mshv_test_irq_table routing = {
+		.nr = 1,
+		.entries[0] = {
+			.gsi = MSHV_TEST_IRQFD_GSI,
+			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE |
+				      (self->apic_id << MSHV_TEST_MSI_DEST_SHIFT),
+			.data = MSHV_TEST_INTERRUPT_VECTOR,
+		},
+	};
+	const struct mshv_test_irq_table original_routing = routing;
+	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
+	struct mshv_user_irqfd original_irqfd;
+
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("installing pending IRQFD route to APIC %#x: %s",
+		       self->apic_id, strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	self->event_fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(self->event_fd, 0);
+	irqfd.fd = self->event_fd;
+	original_irqfd = irqfd;
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
+		TH_LOG("assigning pre-signaled IRQFD: %s", strerror(errno));
+	self->irqfd_assigned = true;
+	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
+	mshv_test_expect_interrupt(_metadata, &self->runner);
+}
+
+/*
+ * With an IRQFD already assigned to an alternate vector, replacing its MSI
+ * route before signaling must deliver the new vector to the running x86 VP.
+ * The old vector reaches the unexpected handler, so stale routing must fail.
+ */
+TEST_F_TIMEOUT(mshv_interrupt, irqfd_routing_update_delivery, 20)
+{
+	struct mshv_test_irq_table routing = {
+		.nr = 1,
+		.entries[0] = {
+			.gsi = MSHV_TEST_IRQFD_GSI,
+			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE |
+				      (self->apic_id << MSHV_TEST_MSI_DEST_SHIFT),
+			.data = MSHV_TEST_IRQFD_STALE_VECTOR,
+		},
+	};
+	struct mshv_test_irq_table original_routing = routing;
+	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
+	struct mshv_user_irqfd original_irqfd;
+	const __u64 value = 1;
+
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("installing initial IRQFD route to APIC %#x: %s",
+		       self->apic_id, strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	self->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(self->event_fd, 0);
+	irqfd.fd = self->event_fd;
+	original_irqfd = irqfd;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
+		TH_LOG("assigning IRQFD before route replacement: %s", strerror(errno));
+	self->irqfd_assigned = true;
+	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
+
+	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
+	mshv_test_expect_loop_started(_metadata, &self->runner);
+	routing.entries[0].data = MSHV_TEST_INTERRUPT_VECTOR;
+	original_routing = routing;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("replacing IRQFD route: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	ASSERT_EQ((ssize_t)sizeof(value), write(self->event_fd, &value, sizeof(value)))
+		TH_LOG("signaling IRQFD after route replacement: %s", strerror(errno));
 	mshv_test_expect_interrupt(_metadata, &self->runner);
 }
 
