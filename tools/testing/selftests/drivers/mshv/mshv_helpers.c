@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,40 @@
 
 #include "mshv_helpers.h"
 
+int mshv_test_wait_readable(int fd, int timeout_ms, short *revents)
+{
+	struct pollfd event = { .fd = fd, .events = POLLIN };
+	struct timespec start, now;
+	int remaining = timeout_ms;
+	int64_t elapsed_ms;
+	int ret;
+
+	*revents = 0;
+	if (timeout_ms < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (clock_gettime(CLOCK_MONOTONIC, &start))
+		return -1;
+	for (;;) {
+		ret = poll(&event, 1, remaining);
+		if (ret >= 0) {
+			*revents = event.revents;
+			return ret;
+		}
+		if (errno != EINTR)
+			return -1;
+		if (clock_gettime(CLOCK_MONOTONIC, &now))
+			return -1;
+		elapsed_ms = (now.tv_sec - start.tv_sec) * 1000LL +
+			     (now.tv_nsec - start.tv_nsec) / 1000000;
+		if (elapsed_ms >= timeout_ms)
+			return 0;
+		remaining = timeout_ms - elapsed_ms;
+	}
+}
+
+/* Thread function to write to an IRQFD repeatedly. */
 void *write_irqfd(void *data)
 {
 	struct irqfd_writer *writer = data;

@@ -347,6 +347,16 @@ int mshv_test_vp_run(int vp_fd, struct mshv_run_vp *exit)
 	return ioctl(vp_fd, MSHV_RUN_VP, exit);
 }
 
+int mshv_test_vp_run_at(int vp_fd, __u64 entry_gpa, struct mshv_run_vp *exit,
+			const char **step)
+{
+	*step = "setting VP entry";
+	if (mshv_test_vp_set_entry(vp_fd, entry_gpa))
+		return -1;
+	*step = "running VP";
+	return mshv_test_vp_run(vp_fd, exit);
+}
+
 static void mshv_test_run_interrupt(int signal)
 {
 	(void)signal;

@@ -287,6 +287,9 @@ int mshv_test_vp_init(struct mshv_test_vp *vp, struct mshv_test_vm *vm,
 		      __u32 index, __u64 entry_gpa, __u64 control_gpa);
 int mshv_test_vp_destroy(struct mshv_test_vp *vp);
 int mshv_test_vp_run(int vp_fd, struct mshv_run_vp *exit);
+/* Select an entry and run once; leave exit interpretation to the caller. */
+int mshv_test_vp_run_at(int vp_fd, __u64 entry_gpa, struct mshv_run_vp *exit,
+			const char **step);
 int mshv_test_vp_run_start(struct mshv_test_runner *runner,
 			   struct mshv_test_vp *vp);
 int mshv_test_vp_run_wait_done(struct mshv_test_runner *runner, unsigned int timeout_ms);
