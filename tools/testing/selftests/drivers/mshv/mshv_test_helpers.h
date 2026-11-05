@@ -20,7 +20,7 @@
 #define MSHV_TEST_IOEVENTFD_TIMEOUT_MS	2000
 
 /* On a recorded skip, the caller must also return from fixture setup. */
-static inline bool mshv_test_open_device(struct __test_metadata *_metadata,
+static inline bool mshv_test_open_dev_mshv(struct __test_metadata *_metadata,
 					 int *fd, bool require_4k_pages)
 {
 	if (geteuid())
