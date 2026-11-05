@@ -565,6 +565,395 @@ TEST_F(mshv, derived_fd_duplication)
 	EXPECT_EQ(0, close(vp_dup));
 }
 
+static const struct mshv_device_attr mshv_device_file_add = {
+	.group = MSHV_DEV_VFIO_FILE,
+	.attr = MSHV_DEV_VFIO_FILE_ADD,
+};
+
+FIXTURE(mshv_device)
+{
+	int fd;
+	int partition_fd;
+	int duplicate_fd;
+	int event_fd;
+	struct mshv_create_device device;
+	struct mshv_create_device second_device;
+	__u8 *scratch;
+	size_t page_size;
+};
+
+FIXTURE_SETUP(mshv_device)
+{
+	long page_size;
+	int ret;
+
+	self->fd = -1;
+	self->partition_fd = -1;
+	self->duplicate_fd = -1;
+	self->event_fd = -1;
+	self->device = (struct mshv_create_device) {
+		.type = MSHV_DEV_TYPE_VFIO,
+		.fd = UINT32_MAX,
+	};
+	self->second_device = self->device;
+	self->scratch = MAP_FAILED;
+	if (!mshv_test_open_device(_metadata, &self->fd, false))
+		return;
+	self->partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(self->partition_fd, 0)
+		TH_LOG("initializing device-test partition: %s", strerror(errno));
+
+	self->device.flags = MSHV_CREATE_DEVICE_TEST;
+	ret = ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_CREATE_DEVICE is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("probing VFIO device support: %s", strerror(errno));
+	ASSERT_EQ(UINT32_MAX, self->device.fd);
+	self->device.flags = 0;
+
+	page_size = sysconf(_SC_PAGESIZE);
+	ASSERT_GT(page_size, (long)sizeof(struct mshv_device_attr));
+	self->page_size = page_size;
+	self->scratch = mmap(NULL, 2 * self->page_size, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, self->scratch);
+	ASSERT_EQ(0, mprotect(self->scratch + self->page_size,
+			      self->page_size, PROT_NONE));
+}
+
+FIXTURE_TEARDOWN(mshv_device)
+{
+	/* ASSERT can enter teardown with its optional-handler trigger still set. */
+	_metadata->trigger = 0;
+	if (self->second_device.fd != UINT32_MAX)
+		EXPECT_EQ(0, close(self->second_device.fd));
+	if (self->duplicate_fd >= 0)
+		EXPECT_EQ(0, close(self->duplicate_fd));
+	if (self->device.fd != UINT32_MAX)
+		EXPECT_EQ(0, close(self->device.fd));
+	if (self->event_fd >= 0)
+		EXPECT_EQ(0, close(self->event_fd));
+	if (self->partition_fd >= 0)
+		EXPECT_EQ(0, close(self->partition_fd));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+	if (self->scratch != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->scratch, 2 * self->page_size));
+}
+
+/*
+ * With an empty partition, repeated CREATE_DEVICE_TEST probes must leave the
+ * request, including its sentinel fd, unchanged and not occupy the bridge
+ * slot. A subsequent real creation must return a usable close-on-exec fd in
+ * the request, rather than as the ioctl return value.
+ */
+TEST_F(mshv_device, device_create_probe)
+{
+	struct mshv_device_attr attr = mshv_device_file_add;
+	struct mshv_create_device original;
+	int flags, i;
+
+	self->device.flags = MSHV_CREATE_DEVICE_TEST;
+	original = self->device;
+	for (i = 0; i < 2; i++) {
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE,
+				   &self->device));
+		ASSERT_EQ(0, memcmp(&original, &self->device, sizeof(original)));
+	}
+
+	self->device.flags = 0;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	expect_cloexec(_metadata, self->device.fd);
+	flags = fcntl(self->device.fd, F_GETFL);
+	ASSERT_GE(flags, 0);
+	EXPECT_EQ(O_RDWR, flags & O_ACCMODE);
+	ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+}
+
+/*
+ * With no bridge installed, an unsupported type and unreadable creation
+ * requests must fail with ENODEV and EFAULT respectively, without changing
+ * readable input or consuming the device slot. Normal creation and an
+ * attribute query must still succeed after all rejected requests.
+ */
+TEST_F(mshv_device, device_create_validation)
+{
+	struct mshv_device_attr attr = mshv_device_file_add;
+	const size_t readable = sizeof(self->device) - 1;
+	void *partial = self->scratch + self->page_size - readable;
+	void *bad[] = { NULL, self->scratch + self->page_size, partial };
+	struct mshv_create_device original;
+	size_t i;
+
+	self->device.type = MSHV_DEV_TYPE_MAX;
+	original = self->device;
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_CREATE_DEVICE,
+			   &self->device, ENODEV);
+	ASSERT_EQ(0, memcmp(&original, &self->device, sizeof(original)));
+
+	self->device.type = MSHV_DEV_TYPE_VFIO;
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		memcpy(partial, &self->device, readable);
+		expect_ioctl_errno(_metadata, self->partition_fd, MSHV_CREATE_DEVICE,
+				   bad[i], EFAULT);
+		EXPECT_EQ(0, memcmp(partial, &self->device, readable));
+	}
+
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+}
+
+/*
+ * A partition permits only one VFIO bridge. Duplicating its fd and closing
+ * the original must preserve both the bridge and the EBUSY creation result.
+ * The last close must release the slot so that a new usable bridge can be
+ * created in the same partition.
+ */
+TEST_F(mshv_device, device_last_close_releases_bridge)
+{
+	struct mshv_device_attr attr = mshv_device_file_add;
+	const struct mshv_create_device original = self->second_device;
+
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_CREATE_DEVICE,
+			   &self->second_device, EBUSY);
+	ASSERT_EQ(0, memcmp(&original, &self->second_device, sizeof(original)));
+
+	self->duplicate_fd = fcntl(self->device.fd, F_DUPFD_CLOEXEC, 0);
+	ASSERT_GE(self->duplicate_fd, 0);
+	ASSERT_EQ(0, close(self->device.fd));
+	self->device.fd = UINT32_MAX;
+	ASSERT_EQ(0, ioctl(self->duplicate_fd, MSHV_HAS_DEVICE_ATTR, &attr));
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_CREATE_DEVICE,
+			   &self->second_device, EBUSY);
+	ASSERT_EQ(0, memcmp(&original, &self->second_device, sizeof(original)));
+
+	ASSERT_EQ(0, close(self->duplicate_fd));
+	self->duplicate_fd = -1;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+}
+
+/*
+ * An empty bridge must retain its partition even after userspace closes the
+ * partition and root-device fds. Supported attribute queries through the
+ * surviving bridge must still succeed, and its final close must succeed.
+ */
+TEST_F(mshv_device, device_survives_parent_close)
+{
+	struct mshv_device_attr attr = mshv_device_file_add;
+
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	ASSERT_EQ(0, close(self->partition_fd));
+	self->partition_fd = -1;
+	ASSERT_EQ(0, close(self->fd));
+	self->fd = -1;
+	ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+	attr.attr = MSHV_DEV_VFIO_FILE_DEL;
+	ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+	ASSERT_EQ(0, close(self->device.fd));
+	self->device.fd = UINT32_MAX;
+}
+
+/*
+ * With an empty bridge, HAS_DEVICE_ATTR must recognize FILE_ADD and FILE_DEL
+ * without dereferencing a NULL payload address. Unknown groups or attributes
+ * must return ENXIO without changing the request or preventing valid queries.
+ */
+TEST_F(mshv_device, device_has_attr)
+{
+	const struct {
+		__u32 group;
+		__u64 attr;
+		int error;
+	} cases[] = {
+		{ MSHV_DEV_VFIO_FILE, MSHV_DEV_VFIO_FILE_ADD, 0 },
+		{ MSHV_DEV_VFIO_FILE, MSHV_DEV_VFIO_FILE_DEL, 0 },
+		{ 0, MSHV_DEV_VFIO_FILE_ADD, ENXIO },
+		{ MSHV_DEV_VFIO_FILE, 0, ENXIO },
+	};
+	struct mshv_device_attr valid = mshv_device_file_add;
+	size_t i;
+
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct mshv_device_attr attr = {
+			.group = cases[i].group,
+			.attr = cases[i].attr,
+		};
+		const struct mshv_device_attr original = attr;
+
+		if (cases[i].error)
+			expect_ioctl_errno(_metadata, self->device.fd,
+					   MSHV_HAS_DEVICE_ATTR, &attr, cases[i].error);
+		else
+			ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR,
+					   &attr));
+		EXPECT_EQ(0, memcmp(&original, &attr, sizeof(attr)));
+		ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &valid));
+	}
+}
+
+/*
+ * On an empty bridge, HAS/SET must reject unreadable outer requests and SET
+ * must reject unreadable nested fd values with EFAULT before changing state.
+ * Check NULL, inaccessible and truncated inputs, then valid requests.
+ * Read-only outer input must remain accepted because neither ioctl copies
+ * results back: HAS succeeds and SET of fd=-1 returns EBADF, not EFAULT.
+ */
+TEST_F(mshv_device, device_attr_input_faults)
+{
+	const unsigned long requests[] = { MSHV_HAS_DEVICE_ATTR, MSHV_SET_DEVICE_ATTR };
+	const __u64 attrs[] = { MSHV_DEV_VFIO_FILE_ADD, MSHV_DEV_VFIO_FILE_DEL };
+	__s32 fd = -1;
+	struct mshv_device_attr attr = mshv_device_file_add;
+	const size_t readable = sizeof(attr) - 1;
+	const size_t fd_readable = sizeof(fd) - 1;
+	void *partial = self->scratch + self->page_size - readable;
+	void *fd_partial = self->scratch + self->page_size - fd_readable;
+	void *bad[] = { NULL, self->scratch + self->page_size, partial };
+	void *fd_bad[] = { NULL, self->scratch + self->page_size, fd_partial };
+	size_t i, j;
+
+	attr.addr = (uintptr_t)&fd;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	for (i = 0; i < ARRAY_SIZE(requests); i++) {
+		for (j = 0; j < ARRAY_SIZE(bad); j++) {
+			memcpy(partial, &attr, readable);
+			expect_ioctl_errno(_metadata, self->device.fd, requests[i],
+					   bad[j], EFAULT);
+			EXPECT_EQ(0, memcmp(partial, &attr, readable));
+			ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+			expect_ioctl_errno(_metadata, self->device.fd,
+					   MSHV_SET_DEVICE_ATTR, &attr, EBADF);
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(attrs); i++) {
+		attr.attr = attrs[i];
+		for (j = 0; j < ARRAY_SIZE(fd_bad); j++) {
+			struct mshv_device_attr original;
+
+			memcpy(fd_partial, &fd, fd_readable);
+			attr.addr = (uintptr_t)fd_bad[j];
+			original = attr;
+			expect_ioctl_errno(_metadata, self->device.fd,
+					   MSHV_SET_DEVICE_ATTR, &attr, EFAULT);
+			EXPECT_EQ(0, memcmp(&original, &attr, sizeof(attr)));
+			EXPECT_EQ(0, memcmp(fd_partial, &fd, fd_readable));
+			attr.addr = (uintptr_t)&fd;
+			expect_ioctl_errno(_metadata, self->device.fd,
+					   MSHV_SET_DEVICE_ATTR, &attr, EBADF);
+			ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+		}
+	}
+
+	memcpy(self->scratch, &attr, sizeof(attr));
+	ASSERT_EQ(0, mprotect(self->scratch, self->page_size, PROT_READ));
+	ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, self->scratch));
+	expect_ioctl_errno(_metadata, self->device.fd, MSHV_SET_DEVICE_ATTR,
+			   self->scratch, EBADF);
+	EXPECT_EQ(0, memcmp(self->scratch, &attr, sizeof(attr)));
+}
+
+/*
+ * Without a real VFIO file, an empty bridge must reject ADD/DEL of fd=-1
+ * with EBADF, ADD of an eventfd with EINVAL, and DEL of that unattached fd
+ * with ENOENT. Unknown groups/attributes must return ENXIO. None may modify
+ * the request or fd value, attach the eventfd, or make it unusable.
+ */
+TEST_F(mshv_device, device_file_validation)
+{
+	const struct {
+		__u32 group;
+		__u64 attr;
+		bool use_eventfd;
+		int error;
+	} cases[] = {
+		{ MSHV_DEV_VFIO_FILE, MSHV_DEV_VFIO_FILE_ADD, false, EBADF },
+		{ MSHV_DEV_VFIO_FILE, MSHV_DEV_VFIO_FILE_DEL, false, EBADF },
+		{ MSHV_DEV_VFIO_FILE, MSHV_DEV_VFIO_FILE_ADD, true, EINVAL },
+		{ MSHV_DEV_VFIO_FILE, MSHV_DEV_VFIO_FILE_DEL, true, ENOENT },
+		{ 0, MSHV_DEV_VFIO_FILE_ADD, true, ENXIO },
+		{ MSHV_DEV_VFIO_FILE, 0, true, ENXIO },
+	};
+	struct mshv_device_attr attr;
+	__s32 fd;
+	__u64 value = 1;
+	size_t i;
+
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	self->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(self->event_fd, 0);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		const struct mshv_device_attr original = {
+			.group = cases[i].group,
+			.attr = cases[i].attr,
+			.addr = (uintptr_t)&fd,
+		};
+		__s32 original_fd;
+
+		fd = -1;
+		if (cases[i].use_eventfd)
+			fd = self->event_fd;
+		original_fd = fd;
+		attr = original;
+		expect_ioctl_errno(_metadata, self->device.fd, MSHV_SET_DEVICE_ATTR,
+				   &attr, cases[i].error);
+		EXPECT_EQ(0, memcmp(&original, &attr, sizeof(attr)));
+		EXPECT_EQ(original_fd, fd);
+	}
+
+	fd = self->event_fd;
+	attr = mshv_device_file_add;
+	attr.attr = MSHV_DEV_VFIO_FILE_DEL;
+	attr.addr = (uintptr_t)&fd;
+	expect_ioctl_errno(_metadata, self->device.fd, MSHV_SET_DEVICE_ATTR,
+			   &attr, ENOENT);
+	ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+	ASSERT_EQ((ssize_t)sizeof(value), write(self->event_fd, &value, sizeof(value)));
+	value = 0;
+	ASSERT_EQ((ssize_t)sizeof(value), read(self->event_fd, &value, sizeof(value)));
+	EXPECT_EQ(1ULL, value);
+}
+
+/*
+ * With an empty bridge and an accessible attribute request, unknown ioctl
+ * numbers or incorrect direction, size or type encodings must return ENOTTY.
+ * The input must remain unchanged, and a valid query must work after every
+ * rejection; no real VFIO file is required.
+ */
+TEST_F(mshv_device, device_ioctl_validation)
+{
+	const unsigned long requests[] = {
+		MSHV_INVALID_IOCTL,
+		_IO(MSHV_IOCTL, _IOC_NR(MSHV_HAS_DEVICE_ATTR)),
+		_IOR(MSHV_IOCTL, _IOC_NR(MSHV_HAS_DEVICE_ATTR), struct mshv_device_attr),
+		_IOW(MSHV_IOCTL, _IOC_NR(MSHV_HAS_DEVICE_ATTR), __u32),
+		_IOW(0xff, _IOC_NR(MSHV_HAS_DEVICE_ATTR), struct mshv_device_attr),
+		_IO(MSHV_IOCTL, _IOC_NR(MSHV_SET_DEVICE_ATTR)),
+		_IOR(MSHV_IOCTL, _IOC_NR(MSHV_SET_DEVICE_ATTR), struct mshv_device_attr),
+		_IOW(MSHV_IOCTL, _IOC_NR(MSHV_SET_DEVICE_ATTR), __u32),
+		_IOW(0xff, _IOC_NR(MSHV_SET_DEVICE_ATTR), struct mshv_device_attr),
+	};
+	__s32 fd = -1;
+	struct mshv_device_attr attr = mshv_device_file_add;
+	struct mshv_device_attr original;
+	size_t i;
+
+	attr.addr = (uintptr_t)&fd;
+	original = attr;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_CREATE_DEVICE, &self->device));
+	for (i = 0; i < ARRAY_SIZE(requests); i++) {
+		expect_ioctl_errno(_metadata, self->device.fd, requests[i], &attr,
+				   ENOTTY);
+		EXPECT_EQ(0, memcmp(&original, &attr, sizeof(attr)));
+		EXPECT_EQ(-1, fd);
+		ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
+	}
+}
+
 TEST_F(mshv, partition_ioctl_validation)
 {
 	struct mshv_user_mem_region mem = {};
