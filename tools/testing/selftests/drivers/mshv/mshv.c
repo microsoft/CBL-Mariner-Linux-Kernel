@@ -1207,18 +1207,6 @@ struct mshv_test_hvcall_output {
 	__u64 after;
 };
 
-static struct mshv_root_hvcall
-hvcall_property_query(struct mshv_test_hvcall_property *input, __u64 *output)
-{
-	return (struct mshv_root_hvcall) {
-		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
-		.in_sz = sizeof(*input),
-		.out_sz = sizeof(*output),
-		.in_ptr = (uintptr_t)input,
-		.out_ptr = (uintptr_t)output,
-	};
-}
-
 struct mshv_test_hvcall_reg_value {
 	__u64 low;
 	__u64 high;
@@ -1244,7 +1232,7 @@ _Static_assert(offsetof(struct mshv_test_hvcall_registers, names) == 16,
 	       "get VP registers input header ABI");
 
 FIXTURE(mshv_hvcall) {
-	int fd;
+	int root_fd;
 	int partition_fd;
 	int vp_fd;
 	int other_partition_fd;
@@ -1270,13 +1258,13 @@ FIXTURE_SETUP(mshv_hvcall)
 	};
 	unsigned int eax, ebx, ecx, edx;
 
-	self->fd = -1;
+	self->root_fd = -1;
 	self->partition_fd = -1;
 	self->vp_fd = -1;
 	self->other_partition_fd = -1;
 	self->other_vp_fd = -1;
 	self->scratch = MAP_FAILED;
-	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
+	if (!mshv_test_open_dev_mshv(_metadata, &self->root_fd, true))
 		return;
 	__cpuid(0x40000000, eax, ebx, ecx, edx);
 	if (eax < 0x40000003)
@@ -1287,7 +1275,7 @@ FIXTURE_SETUP(mshv_hvcall)
 	__cpuid(0x40000003, eax, ebx, ecx, edx);
 	self->root_privileges = ((__u64)ebx << 32) | eax;
 
-	self->partition_fd = create_initialized_partition(self->fd, 0);
+	self->partition_fd = create_initialized_partition(self->root_fd, 0);
 	ASSERT_GE(self->partition_fd, 0);
 	self->vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create);
 	ASSERT_GE(self->vp_fd, 0);
@@ -1313,19 +1301,18 @@ FIXTURE_TEARDOWN(mshv_hvcall)
 		EXPECT_EQ(0, close(self->other_partition_fd));
 	if (self->partition_fd >= 0)
 		EXPECT_EQ(0, close(self->partition_fd));
-	if (self->fd >= 0)
-		EXPECT_EQ(0, close(self->fd));
+	if (self->root_fd >= 0)
+		EXPECT_EQ(0, close(self->root_fd));
 	if (self->scratch != MAP_FAILED)
 		EXPECT_EQ(0, munmap(self->scratch, 2 * MSHV_HV_PAGE_SIZE));
 }
 
 /*
- * With an idle child partition and VP, child property queries must match
- * the legacy query. A root query must match host CPUID or report EIO with
- * ACCESS_DENIED and leave output untouched if self-querying is restricted.
- * Only status may change in a denied request; input and guards must survive.
+ * With an idle child partition, a partition-fd property query must match
+ * the legacy query. Status and reps must be zero, and the request, input
+ * and output guards must remain unchanged.
  */
-TEST_F(mshv_hvcall, hvcall_property_readback)
+TEST_F(mshv_hvcall, partition_property_readback)
 {
 	struct mshv_test_hvcall_property query_input = {
 		.partition_id = UINT64_MAX,
@@ -1334,43 +1321,30 @@ TEST_F(mshv_hvcall, hvcall_property_readback)
 	struct mshv_test_hvcall_output query_output = {
 		.before = UINT64_MAX, .after = UINT64_MAX,
 	};
-	struct mshv_root_hvcall query = hvcall_property_query(&query_input,
-							    &query_output.value);
-	const int fds[] = { self->fd, self->partition_fd, self->vp_fd };
-	const struct mshv_test_hvcall_property input = query_input;
-	const struct mshv_root_hvcall original = query;
-	size_t i;
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	const struct mshv_root_hvcall original_request = query;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(fds); i++) {
-		struct mshv_root_hvcall expected_query = original;
-		__u64 expected = self->child_privileges;
-
-		if (!i)
-			expected = self->root_privileges;
-		query_output.value = ~expected;
-		ret = ioctl(fds[i], MSHV_ROOT_HVCALL, &query);
-		if (ret < 0 && errno == ENOTTY)
-			SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
-		if (!i && ret == -1 && errno == EIO &&
-		    query.status == MSHV_TEST_STATUS_ACCESS_DENIED) {
-			TH_LOG("Root privilege self-query denied by hypervisor");
-			expected_query.status = MSHV_TEST_STATUS_ACCESS_DENIED;
-			expected = ~expected;
-		} else {
-			ASSERT_EQ(0, ret)
-				TH_LOG("fd index=%zu status=%#x errno=%d", i,
-				       query.status, errno);
-		}
-		EXPECT_EQ(expected_query.status, query.status);
-		EXPECT_EQ(0, query.reps);
-		EXPECT_EQ(expected, query_output.value);
-		EXPECT_EQ(UINT64_MAX, query_output.before);
-		EXPECT_EQ(UINT64_MAX, query_output.after);
-		EXPECT_EQ(0, memcmp(&input, &query_input, sizeof(input)));
-		EXPECT_EQ(0, memcmp(&expected_query, &query, sizeof(query)));
-		query = original;
-	}
+	query_output.value = ~self->child_privileges;
+	ret = ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	EXPECT_EQ(0, query.status);
+	EXPECT_EQ(0, query.reps);
+	EXPECT_EQ(self->child_privileges, query_output.value);
+	EXPECT_EQ(UINT64_MAX, query_output.before);
+	EXPECT_EQ(UINT64_MAX, query_output.after);
+	EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+	EXPECT_EQ(0, memcmp(&original_request, &query, sizeof(query)));
 }
 
 /*
@@ -1378,14 +1352,14 @@ TEST_F(mshv_hvcall, hvcall_property_readback)
  * IDs and SELF in GET_VP_REGISTERS must be replaced with the fd's partition,
  * for both partition and VP fds, without rewriting the userspace input.
  */
-TEST_F(mshv_hvcall, hvcall_partition_isolation)
+TEST_F(mshv_hvcall, partition_isolation)
 {
 	const __u64 ids[] = { 0, UINT64_MAX, 0xdeadbeefdeadbeefULL };
-	const __u64 values[] = { MSHV_TEST_HVCALL_RAX, 0x8877665544332211ULL };
+	const __u64 other_rax = 0x8877665544332211ULL;
 	struct mshv_create_vp create = { .vp_index = 0 };
 	struct hv_register_assoc reg = {
 		.name = MSHV_TEST_REG_RAX,
-		.value.reg64 = values[1],
+		.value.reg64 = other_rax,
 	};
 	struct mshv_vp_registers regs = { .count = 1, .regs = &reg };
 	struct mshv_test_hvcall_registers input = {
@@ -1396,63 +1370,101 @@ TEST_F(mshv_hvcall, hvcall_partition_isolation)
 		struct mshv_test_hvcall_reg_value value;
 		__u64 after;
 	} output = { .before = UINT64_MAX, .after = UINT64_MAX };
-	int fds[2][2];
-	size_t i, j, k;
+	struct {
+		const char *name;
+		int fd;
+		__u64 expected_rax;
+	} targets[] = {
+		{ "partition", self->partition_fd, MSHV_TEST_HVCALL_RAX },
+		{ "VP", self->vp_fd, MSHV_TEST_HVCALL_RAX },
+		{ "other partition", -1, other_rax },
+		{ "other VP", -1, other_rax },
+	};
+	size_t i, j;
 	int ret;
 
-	self->other_partition_fd = create_initialized_partition(self->fd, 0);
+	self->other_partition_fd = create_initialized_partition(self->root_fd, 0);
 	ASSERT_GE(self->other_partition_fd, 0);
 	self->other_vp_fd = ioctl(self->other_partition_fd, MSHV_CREATE_VP, &create);
 	ASSERT_GE(self->other_vp_fd, 0);
 	ASSERT_EQ(0, ioctl(self->other_vp_fd, MSHV_SET_VP_REGISTERS, &regs));
-	fds[0][0] = self->partition_fd;
-	fds[0][1] = self->vp_fd;
-	fds[1][0] = self->other_partition_fd;
-	fds[1][1] = self->other_vp_fd;
-	for (i = 0; i < ARRAY_SIZE(fds); i++) {
-		for (j = 0; j < ARRAY_SIZE(fds[i]); j++) {
-			for (k = 0; k < ARRAY_SIZE(ids); k++) {
-				struct mshv_test_hvcall_registers original_input;
-				struct mshv_root_hvcall request = {
-					.code = MSHV_TEST_HVCALL_GET_REGISTERS,
-					.reps = 1,
-					.in_sz = offsetof(typeof(input), names) +
-						 sizeof(input.names[0]),
-					.out_sz = sizeof(output.value),
-					.in_ptr = (uintptr_t)&input,
-					.out_ptr = (uintptr_t)&output.value,
-				};
-				const struct mshv_root_hvcall original = request;
+	targets[2].fd = self->other_partition_fd;
+	targets[3].fd = self->other_vp_fd;
+	for (i = 0; i < ARRAY_SIZE(targets); i++) {
+		for (j = 0; j < ARRAY_SIZE(ids); j++) {
+			struct mshv_test_hvcall_registers original_input;
+			struct mshv_root_hvcall request = {
+				.code = MSHV_TEST_HVCALL_GET_REGISTERS,
+				.reps = 1,
+				.in_sz = offsetof(typeof(input), names) +
+					 sizeof(input.names[0]),
+				.out_sz = sizeof(output.value),
+				.in_ptr = (uintptr_t)&input,
+				.out_ptr = (uintptr_t)&output.value,
+			};
+			const struct mshv_root_hvcall original_request = request;
 
-				input.partition_id = ids[k];
-				original_input = input;
-				memset(&output.value, MSHV_TEST_POISON_BYTE,
-				       sizeof(output.value));
-				ret = ioctl(fds[i][j], MSHV_ROOT_HVCALL, &request);
-				if (ret < 0 && errno == ENOTTY)
-					SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
-				ASSERT_EQ(0, ret)
-					TH_LOG("partition=%zu fd kind=%zu id=%#llx status=%#x",
-					       i, j, ids[k], request.status);
-				EXPECT_EQ(0, request.status);
-				EXPECT_EQ(1, request.reps);
-				EXPECT_EQ(values[i], output.value.low);
-				EXPECT_EQ(UINT64_MAX, output.before);
-				EXPECT_EQ(UINT64_MAX, output.after);
-				EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
-				EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
-			}
+			input.partition_id = ids[j];
+			original_input = input;
+			memset(&output.value, MSHV_TEST_POISON_BYTE,
+			       sizeof(output.value));
+			ret = ioctl(targets[i].fd, MSHV_ROOT_HVCALL, &request);
+			if (ret < 0 && errno == ENOTTY)
+				SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+			ASSERT_EQ(0, ret)
+				TH_LOG("target=%s id=%#llx status=%#x",
+				       targets[i].name, ids[j], request.status);
+			EXPECT_EQ(0, request.status);
+			EXPECT_EQ(1, request.reps);
+			EXPECT_EQ(targets[i].expected_rax, output.value.low);
+			EXPECT_EQ(UINT64_MAX, output.before);
+			EXPECT_EQ(UINT64_MAX, output.after);
+			EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
+			EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
 		}
 	}
 }
 
+#define MSHV_TEST_HVCALL_INVALID_FIELDS 7
+
+struct mshv_test_hvcall_validation_case {
+	char name[32];
+	struct mshv_root_hvcall request;
+};
+
+static void hvcall_build_validation_cases(const struct mshv_root_hvcall *query,
+					 struct mshv_test_hvcall_validation_case *cases)
+{
+	size_t i, n = 0;
+
+	for (i = 0; i < MSHV_TEST_HVCALL_INVALID_FIELDS + sizeof(query->rsvd); i++)
+		cases[i].request = *query;
+	strcpy(cases[n].name, "nonzero_status");
+	cases[n++].request.status = 1;
+	strcpy(cases[n].name, "missing_input");
+	cases[n++].request.in_ptr = 0;
+	strcpy(cases[n].name, "input_too_small");
+	cases[n++].request.in_sz = sizeof(__u64) - 1;
+	strcpy(cases[n].name, "input_too_large");
+	cases[n++].request.in_sz = MSHV_HV_PAGE_SIZE + 1;
+	strcpy(cases[n].name, "missing_output_size");
+	cases[n++].request.out_sz = 0;
+	strcpy(cases[n].name, "output_too_large");
+	cases[n++].request.out_sz = MSHV_HV_PAGE_SIZE + 1;
+	strcpy(cases[n].name, "disallowed_code");
+	cases[n++].request.code = 0;
+	for (i = 0; i < sizeof(query->rsvd); i++) {
+		snprintf(cases[n].name, sizeof(cases[n].name), "reserved_byte_%zu", i);
+		cases[n++].request.rsvd[i] = 1;
+	}
+}
+
 /*
- * Using an allowlisted property query, reject one bad field at a time on
- * all three fd types with EINVAL and unchanged buffers. Successful controls
- * use the partition fd for root cases, since root self-queries may be denied.
- * A valid register query is allowed through a child fd but not the root fd.
+ * With an idle child and a valid partition-fd property query, reject one
+ * bad request field at a time with EINVAL and unchanged buffers. A restored
+ * query on the same partition fd must still return the child privileges.
  */
-TEST_F(mshv_hvcall, hvcall_validation)
+TEST_F(mshv_hvcall, partition_validation)
 {
 	struct mshv_test_hvcall_property query_input = {
 		.partition_id = UINT64_MAX,
@@ -1461,94 +1473,60 @@ TEST_F(mshv_hvcall, hvcall_validation)
 	struct mshv_test_hvcall_output query_output = {
 		.before = UINT64_MAX, .after = UINT64_MAX,
 	};
-	struct mshv_root_hvcall query = hvcall_property_query(&query_input,
-							    &query_output.value);
-	const int fds[] = { self->fd, self->partition_fd, self->vp_fd };
-	const struct mshv_test_hvcall_property input = query_input;
-	struct mshv_root_hvcall cases[7 + sizeof(query.rsvd)];
-	struct mshv_test_hvcall_registers reg_input = {
-		.partition_id = UINT64_MAX,
-		.names = { MSHV_TEST_REG_RAX },
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
 	};
-	const struct mshv_test_hvcall_registers original_input = reg_input;
-	struct mshv_test_hvcall_reg_value output = { UINT64_MAX, UINT64_MAX };
-	struct mshv_root_hvcall request = {
-		.code = MSHV_TEST_HVCALL_GET_REGISTERS,
-		.reps = 1,
-		.in_sz = offsetof(typeof(reg_input), names) + sizeof(reg_input.names[0]),
-		.out_sz = sizeof(output),
-		.in_ptr = (uintptr_t)&reg_input,
-		.out_ptr = (uintptr_t)&output,
-	};
-	const struct mshv_root_hvcall original = request;
-	size_t i, j, n = 0;
+	const struct mshv_test_hvcall_property original_input = query_input;
+	struct mshv_test_hvcall_validation_case
+		cases[MSHV_TEST_HVCALL_INVALID_FIELDS + sizeof(query.rsvd)];
+	size_t i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(cases); i++)
-		cases[i] = query;
-	cases[n++].status = 1;
-	cases[n++].in_ptr = 0;
-	cases[n++].in_sz = sizeof(__u64) - 1;
-	cases[n++].in_sz = MSHV_HV_PAGE_SIZE + 1;
-	cases[n++].out_sz = 0;
-	cases[n++].out_sz = MSHV_HV_PAGE_SIZE + 1;
-	cases[n++].code = 0;
-	for (i = 0; i < sizeof(query.rsvd); i++)
-		cases[n++].rsvd[i] = 1;
+	hvcall_build_validation_cases(&query, cases);
 
-	for (i = 0; i < ARRAY_SIZE(fds); i++) {
-		const __u64 expected = self->child_privileges;
-		int control_fd = i ? fds[i] : self->partition_fd;
+	ret = ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	ASSERT_EQ(0, query.status);
+	ASSERT_EQ(0, query.reps);
+	ASSERT_EQ(self->child_privileges, query_output.value);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct mshv_root_hvcall request = cases[i].request;
 
-		ret = ioctl(control_fd, MSHV_ROOT_HVCALL, &query);
-		if (ret < 0 && errno == ENOTTY)
-			SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
-		ASSERT_EQ(0, ret);
-		ASSERT_EQ(0, query.status);
-		ASSERT_EQ(0, query.reps);
-		ASSERT_EQ(expected, query_output.value);
-		for (j = 0; j < ARRAY_SIZE(cases); j++) {
-			struct mshv_root_hvcall bad = cases[j];
-
-			TH_LOG("fd index=%zu validation case=%zu", i, j);
-			query_output.value = ~expected;
-			expect_ioctl_errno(_metadata, fds[i], MSHV_ROOT_HVCALL,
-					   &bad, EINVAL);
-			EXPECT_EQ(0, memcmp(&cases[j], &bad, sizeof(bad)));
-			EXPECT_EQ(0, memcmp(&input, &query_input, sizeof(input)));
-			EXPECT_EQ(~expected, query_output.value);
-			EXPECT_EQ(UINT64_MAX, query_output.before);
-			EXPECT_EQ(UINT64_MAX, query_output.after);
-			ASSERT_EQ(0, ioctl(control_fd, MSHV_ROOT_HVCALL, &query));
-			EXPECT_EQ(0, query.status);
-			EXPECT_EQ(0, query.reps);
-			EXPECT_EQ(expected, query_output.value);
-		}
+		TH_LOG("validation case=%s", cases[i].name);
+		query_output.value = ~self->child_privileges;
+		expect_ioctl_errno(_metadata, self->partition_fd, MSHV_ROOT_HVCALL,
+				   &request, EINVAL);
+		EXPECT_EQ(0, memcmp(&cases[i].request, &request, sizeof(request)));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->child_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
+		EXPECT_EQ(0, query.status);
+		EXPECT_EQ(0, query.reps);
+		EXPECT_EQ(self->child_privileges, query_output.value);
 	}
-
-	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &request));
-	ASSERT_EQ(MSHV_TEST_HVCALL_RAX, output.low);
-	ASSERT_EQ(0, memcmp(&original, &request, sizeof(request)));
-	output.low = UINT64_MAX;
-	output.high = UINT64_MAX;
-	expect_ioctl_errno(_metadata, self->fd, MSHV_ROOT_HVCALL, &request, EINVAL);
-	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
-	EXPECT_EQ(0, memcmp(&original_input, &reg_input, sizeof(reg_input)));
-	EXPECT_EQ(UINT64_MAX, output.low);
-	EXPECT_EQ(UINT64_MAX, output.high);
-	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &request));
-	EXPECT_EQ(MSHV_TEST_HVCALL_RAX, output.low);
-	EXPECT_EQ(0, request.status);
-	EXPECT_EQ(1, request.reps);
 }
 
+struct mshv_test_hvcall_fault {
+	const char *name;
+	void *address;
+};
+
 /*
- * On all three fd types, allowlisted read-only queries must return EFAULT
+ * With a valid child property query, the partition fd must return EFAULT
  * for unreadable outer requests and non-NULL unreadable nested input.
- * Guard-page prefixes, readable input and separate output must remain intact.
- * Restored queries succeed, using the partition fd for denied root queries.
+ * Readable prefixes, input and output guards must survive; each restored
+ * query on the same partition fd must succeed.
  */
-TEST_F(mshv_hvcall, hvcall_input_faults)
+TEST_F(mshv_hvcall, partition_input_faults)
 {
 	struct mshv_test_hvcall_property query_input = {
 		.partition_id = UINT64_MAX,
@@ -1557,77 +1535,86 @@ TEST_F(mshv_hvcall, hvcall_input_faults)
 	struct mshv_test_hvcall_output query_output = {
 		.before = UINT64_MAX, .after = UINT64_MAX,
 	};
-	struct mshv_root_hvcall query = hvcall_property_query(&query_input,
-							    &query_output.value);
-	const int fds[] = { self->fd, self->partition_fd, self->vp_fd };
-	const struct mshv_test_hvcall_property input = query_input;
-	const size_t readable = sizeof(query) - 1;
-	const size_t input_readable = sizeof(input) - 1;
-	void *guard = self->scratch + MSHV_HV_PAGE_SIZE;
-	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - readable;
-	void *input_partial = self->scratch + MSHV_HV_PAGE_SIZE - input_readable;
-	void *bad[] = { NULL, guard, partial };
-	void *bad_input[] = { guard, input_partial };
-	size_t i, j;
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	const size_t request_prefix_size = sizeof(query) - 1;
+	const size_t input_prefix_size = sizeof(original_input) - 1;
+	void *unreadable_page = self->scratch + MSHV_HV_PAGE_SIZE;
+	void *truncated_request = self->scratch + MSHV_HV_PAGE_SIZE - request_prefix_size;
+	void *truncated_input = self->scratch + MSHV_HV_PAGE_SIZE - input_prefix_size;
+	const struct mshv_test_hvcall_fault request_faults[] = {
+		{ "null_request", NULL },
+		{ "unreadable_request", unreadable_page },
+		{ "truncated_request", truncated_request },
+	};
+	const struct mshv_test_hvcall_fault input_faults[] = {
+		{ "unreadable_input", unreadable_page },
+		{ "truncated_input", truncated_input },
+	};
+	size_t i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(fds); i++) {
-		const __u64 expected = self->child_privileges;
-		int control_fd = i ? fds[i] : self->partition_fd;
+	ret = ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	ASSERT_EQ(0, query.status);
+	ASSERT_EQ(0, query.reps);
+	ASSERT_EQ(self->child_privileges, query_output.value);
+	for (i = 0; i < ARRAY_SIZE(request_faults); i++) {
+		TH_LOG("input fault=%s", request_faults[i].name);
+		memcpy(truncated_request, &query, request_prefix_size);
+		query_output.value = ~self->child_privileges;
+		expect_ioctl_errno(_metadata, self->partition_fd, MSHV_ROOT_HVCALL,
+				   request_faults[i].address, EFAULT);
+		EXPECT_EQ(0, memcmp(truncated_request, &query, request_prefix_size));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->child_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
+		EXPECT_EQ(0, query.status);
+		EXPECT_EQ(0, query.reps);
+		EXPECT_EQ(self->child_privileges, query_output.value);
+	}
+	for (i = 0; i < ARRAY_SIZE(input_faults); i++) {
+		struct mshv_root_hvcall request = query;
+		struct mshv_root_hvcall original_request;
 
-		ret = ioctl(control_fd, MSHV_ROOT_HVCALL, &query);
-		if (ret < 0 && errno == ENOTTY)
-			SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
-		ASSERT_EQ(0, ret);
-		ASSERT_EQ(0, query.status);
-		ASSERT_EQ(0, query.reps);
-		ASSERT_EQ(expected, query_output.value);
-		for (j = 0; j < ARRAY_SIZE(bad); j++) {
-			memcpy(partial, &query, readable);
-			query_output.value = ~expected;
-			expect_ioctl_errno(_metadata, fds[i], MSHV_ROOT_HVCALL,
-					   bad[j], EFAULT);
-			EXPECT_EQ(0, memcmp(partial, &query, readable));
-			EXPECT_EQ(0, memcmp(&input, &query_input, sizeof(input)));
-			EXPECT_EQ(~expected, query_output.value);
-			EXPECT_EQ(UINT64_MAX, query_output.before);
-			EXPECT_EQ(UINT64_MAX, query_output.after);
-			ASSERT_EQ(0, ioctl(control_fd, MSHV_ROOT_HVCALL, &query));
-			EXPECT_EQ(0, query.status);
-			EXPECT_EQ(0, query.reps);
-			EXPECT_EQ(expected, query_output.value);
-		}
-		for (j = 0; j < ARRAY_SIZE(bad_input); j++) {
-			struct mshv_root_hvcall request = query;
-			struct mshv_root_hvcall original;
-
-			request.in_ptr = (uintptr_t)bad_input[j];
-			original = request;
-			memcpy(input_partial, &input, input_readable);
-			query_output.value = ~expected;
-			expect_ioctl_errno(_metadata, fds[i], MSHV_ROOT_HVCALL,
-					   &request, EFAULT);
-			EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
-			EXPECT_EQ(0, memcmp(input_partial, &input, input_readable));
-			EXPECT_EQ(0, memcmp(&input, &query_input, sizeof(input)));
-			EXPECT_EQ(~expected, query_output.value);
-			EXPECT_EQ(UINT64_MAX, query_output.before);
-			EXPECT_EQ(UINT64_MAX, query_output.after);
-			ASSERT_EQ(0, ioctl(control_fd, MSHV_ROOT_HVCALL, &query));
-			EXPECT_EQ(0, query.status);
-			EXPECT_EQ(0, query.reps);
-			EXPECT_EQ(expected, query_output.value);
-		}
+		TH_LOG("input fault=%s", input_faults[i].name);
+		request.in_ptr = (uintptr_t)input_faults[i].address;
+		original_request = request;
+		memcpy(truncated_input, &original_input, input_prefix_size);
+		query_output.value = ~self->child_privileges;
+		expect_ioctl_errno(_metadata, self->partition_fd, MSHV_ROOT_HVCALL,
+				   &request, EFAULT);
+		EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
+		EXPECT_EQ(0, memcmp(truncated_input, &original_input, input_prefix_size));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->child_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
+		EXPECT_EQ(0, query.status);
+		EXPECT_EQ(0, query.reps);
+		EXPECT_EQ(self->child_privileges, query_output.value);
 	}
 }
 
 /*
- * A read-only outer request must fail copyback before the separate output
- * is written. With a writable request, inaccessible, read-only and truncated
- * outputs must return EFAULT after successful status/reps copyback. Partial
- * output writes need not roll back; a subsequent valid query must succeed.
+ * For a valid partition-fd query, a read-only outer request must fail copyback
+ * before the separate output is written. Inaccessible, read-only and truncated
+ * outputs must return EFAULT after successful status/reps copyback to a writable
+ * request. Partial output writes need not roll back; a valid query must recover.
  */
-TEST_F(mshv_hvcall, hvcall_copyback_faults)
+TEST_F(mshv_hvcall, partition_copyback_faults)
 {
 	struct mshv_test_hvcall_property query_input = {
 		.partition_id = UINT64_MAX,
@@ -1636,15 +1623,25 @@ TEST_F(mshv_hvcall, hvcall_copyback_faults)
 	struct mshv_test_hvcall_output query_output = {
 		.before = UINT64_MAX, .after = UINT64_MAX,
 	};
-	struct mshv_root_hvcall query = hvcall_property_query(&query_input,
-							    &query_output.value);
-	const struct mshv_test_hvcall_property input = query_input;
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
 	struct mshv_root_hvcall *request_in_scratch = (void *)self->scratch;
-	/* Bad output pointers for testing copyback faults */
-	void *bad[] = {
-		self->scratch + MSHV_HV_PAGE_SIZE,
-		self->scratch,
-		self->scratch + MSHV_HV_PAGE_SIZE - sizeof(query_output.value) / 2,
+	const struct {
+		const char *name;
+		void *address;
+		bool read_only;
+	} output_faults[] = {
+		{ "unreadable_output", self->scratch + MSHV_HV_PAGE_SIZE, false },
+		{ "read_only_output", self->scratch, true },
+		{ "truncated_output",
+		  self->scratch + MSHV_HV_PAGE_SIZE - sizeof(query_output.value) / 2,
+		  false },
 	};
 	size_t i;
 	int ret;
@@ -1662,7 +1659,7 @@ TEST_F(mshv_hvcall, hvcall_copyback_faults)
 	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_ROOT_HVCALL,
 			   request_in_scratch, EFAULT);
 	EXPECT_EQ(0, memcmp(request_in_scratch, &query, sizeof(*request_in_scratch)));
-	EXPECT_EQ(0, memcmp(&input, &query_input, sizeof(input)));
+	EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
 	EXPECT_EQ(~self->child_privileges, query_output.value);
 	EXPECT_EQ(UINT64_MAX, query_output.before);
 	EXPECT_EQ(UINT64_MAX, query_output.after);
@@ -1670,26 +1667,27 @@ TEST_F(mshv_hvcall, hvcall_copyback_faults)
 	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
 	EXPECT_EQ(self->child_privileges, query_output.value);
 
-	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+	for (i = 0; i < ARRAY_SIZE(output_faults); i++) {
 		struct mshv_root_hvcall request = query;
-		struct mshv_root_hvcall original;
+		struct mshv_root_hvcall original_request;
 
+		TH_LOG("output fault=%s", output_faults[i].name);
 		memset(self->scratch, MSHV_TEST_POISON_BYTE, MSHV_HV_PAGE_SIZE);
-		request.out_ptr = (uintptr_t)bad[i];
-		original = request;
-		if (bad[i] == self->scratch)
+		request.out_ptr = (uintptr_t)output_faults[i].address;
+		original_request = request;
+		if (output_faults[i].read_only)
 			ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
 		query_output.value = ~self->child_privileges;
 		expect_ioctl_errno(_metadata, self->partition_fd, MSHV_ROOT_HVCALL,
 				   &request, EFAULT);
 		EXPECT_EQ(0, request.status);
 		EXPECT_EQ(0, request.reps);
-		EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
-		EXPECT_EQ(0, memcmp(&input, &query_input, sizeof(input)));
+		EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
 		EXPECT_EQ(~self->child_privileges, query_output.value);
 		EXPECT_EQ(UINT64_MAX, query_output.before);
 		EXPECT_EQ(UINT64_MAX, query_output.after);
-		if (bad[i] == self->scratch) {
+		if (output_faults[i].read_only) {
 			for (size_t j = 0; j < sizeof(query_output.value); j++)
 				EXPECT_EQ(MSHV_TEST_POISON_BYTE, self->scratch[j]);
 			ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE,
@@ -1706,68 +1704,64 @@ TEST_F(mshv_hvcall, hvcall_copyback_faults)
 }
 
 /*
- * An idle VP has known RAX/RSP values. Repeated reads through partition and
- * VP fds must return all 1, 2 or 256 requested values and the exact completed
- * count. The largest output fills a page; every output ends at a guard page.
+ * An idle VP has known RAX/RSP values. Reads through its partition fd must
+ * return all 1, 2 or 256 requested values and the exact completed count.
+ * The largest output fills a page; every output ends at a guard page.
  */
-TEST_F(mshv_hvcall, hvcall_repetitions)
+TEST_F(mshv_hvcall, partition_repetitions)
 {
-	const int fds[] = { self->partition_fd, self->vp_fd };
 	const __u16 counts[] = { 1, 2, MSHV_TEST_HVCALL_MAX_REGS };
 	const __u64 values[] = { MSHV_TEST_HVCALL_RAX, MSHV_TEST_HVCALL_RSP };
 	const __u32 names[] = { MSHV_TEST_REG_RAX, MSHV_TEST_REG_RSP };
 	struct mshv_test_hvcall_registers input = { .partition_id = UINT64_MAX };
 	struct mshv_test_hvcall_registers original_input;
-	size_t i, j, k;
+	size_t i, j;
 	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(input.names); i++)
 		input.names[i] = names[i % ARRAY_SIZE(names)];
 	original_input = input;
-	for (i = 0; i < ARRAY_SIZE(fds); i++) {
-		for (j = 0; j < ARRAY_SIZE(counts); j++) {
-			const size_t size = counts[j] * sizeof(struct mshv_test_hvcall_reg_value);
-			struct mshv_test_hvcall_reg_value *output =
-				(void *)(self->scratch + MSHV_HV_PAGE_SIZE - size);
-			struct mshv_root_hvcall request = {
-				.code = MSHV_TEST_HVCALL_GET_REGISTERS,
-				.reps = counts[j],
-				.in_sz = offsetof(typeof(input), names) +
-					 counts[j] * sizeof(input.names[0]),
-				.out_sz = size,
-				.in_ptr = (uintptr_t)&input,
-				.out_ptr = (uintptr_t)output,
-			};
-			const struct mshv_root_hvcall original = request;
+	for (i = 0; i < ARRAY_SIZE(counts); i++) {
+		const size_t size = counts[i] * sizeof(struct mshv_test_hvcall_reg_value);
+		struct mshv_test_hvcall_reg_value *output =
+			(void *)(self->scratch + MSHV_HV_PAGE_SIZE - size);
+		struct mshv_root_hvcall request = {
+			.code = MSHV_TEST_HVCALL_GET_REGISTERS,
+			.reps = counts[i],
+			.in_sz = offsetof(typeof(input), names) +
+				 counts[i] * sizeof(input.names[0]),
+			.out_sz = size,
+			.in_ptr = (uintptr_t)&input,
+			.out_ptr = (uintptr_t)output,
+		};
+		const struct mshv_root_hvcall original_request = request;
 
-			memset(self->scratch, MSHV_TEST_POISON_BYTE, MSHV_HV_PAGE_SIZE);
-			ret = ioctl(fds[i], MSHV_ROOT_HVCALL, &request);
-			if (ret < 0 && errno == ENOTTY)
-				SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
-			ASSERT_EQ(0, ret)
-				TH_LOG("fd index=%zu count=%u status=%#x completed=%u errno=%d",
-				       i, counts[j], request.status, request.reps, errno);
-			EXPECT_EQ(0, request.status);
-			ASSERT_EQ(counts[j], request.reps);
-			for (k = 0; k < counts[j]; k++)
-				EXPECT_EQ(values[k % ARRAY_SIZE(values)], output[k].low);
-			EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
-			EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
-			if (size < MSHV_HV_PAGE_SIZE)
-				EXPECT_EQ(MSHV_TEST_POISON_BYTE,
-					  self->scratch[MSHV_HV_PAGE_SIZE - size - 1]);
-		}
+		memset(self->scratch, MSHV_TEST_POISON_BYTE, MSHV_HV_PAGE_SIZE);
+		ret = ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &request);
+		if (ret < 0 && errno == ENOTTY)
+			SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+		ASSERT_EQ(0, ret)
+			TH_LOG("count=%u status=%#x completed=%u errno=%d",
+			       counts[i], request.status, request.reps, errno);
+		EXPECT_EQ(0, request.status);
+		ASSERT_EQ(counts[i], request.reps);
+		for (j = 0; j < counts[i]; j++)
+			EXPECT_EQ(values[j % ARRAY_SIZE(values)], output[j].low);
+		EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
+		EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
+		if (size < MSHV_HV_PAGE_SIZE)
+			EXPECT_EQ(MSHV_TEST_POISON_BYTE,
+				  self->scratch[MSHV_HV_PAGE_SIZE - size - 1]);
 	}
 }
 
 /*
- * On partition and VP fds, submit UINT32_MAX as a malformed property selector:
+ * On an idle child's partition fd, submit UINT32_MAX as a malformed selector:
  * expect EINVAL and hypervisor INVALID_PARAMETER with no output copy. The
  * nonzero status distinguishes this from driver validation. A fresh valid
- * query must then succeed. Root queries are excluded because access denial
- * may take precedence over property validation.
+ * query on the same partition fd must then succeed.
  */
-TEST_F(mshv_hvcall, hvcall_error_status)
+TEST_F(mshv_hvcall, partition_error_status)
 {
 	struct mshv_test_hvcall_property query_input = {
 		.partition_id = UINT64_MAX,
@@ -1776,47 +1770,47 @@ TEST_F(mshv_hvcall, hvcall_error_status)
 	struct mshv_test_hvcall_output query_output = {
 		.before = UINT64_MAX, .after = UINT64_MAX,
 	};
-	struct mshv_root_hvcall query = hvcall_property_query(&query_input,
-							    &query_output.value);
-	const int fds[] = { self->partition_fd, self->vp_fd };
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
 	struct mshv_test_hvcall_property input = {
 		.partition_id = UINT64_MAX,
 		.property_code = UINT32_MAX,
 	};
 	const struct mshv_test_hvcall_property original_input = input;
-	size_t i;
+	struct mshv_root_hvcall request = query;
+	struct mshv_root_hvcall expected_request;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(fds); i++) {
-		struct mshv_root_hvcall request = query;
-		struct mshv_root_hvcall expected;
-		__u64 value = self->child_privileges;
-
-		ret = ioctl(fds[i], MSHV_ROOT_HVCALL, &query);
-		if (ret < 0 && errno == ENOTTY)
-			SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
-		ASSERT_EQ(0, ret);
-		ASSERT_EQ(0, query.status);
-		ASSERT_EQ(0, query.reps);
-		ASSERT_EQ(value, query_output.value);
-		request.in_ptr = (uintptr_t)&input;
-		expected = request;
-		expected.status = MSHV_TEST_STATUS_INVALID_PARAMETER;
-		query_output.value = ~value;
-		TH_LOG("fd index=%zu property=%#x", i, input.property_code);
-		expect_ioctl_errno(_metadata, fds[i], MSHV_ROOT_HVCALL, &request, EINVAL);
-		EXPECT_EQ(MSHV_TEST_STATUS_INVALID_PARAMETER, request.status);
-		EXPECT_EQ(0, request.reps);
-		EXPECT_EQ(0, memcmp(&expected, &request, sizeof(request)));
-		EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
-		EXPECT_EQ(~value, query_output.value);
-		EXPECT_EQ(UINT64_MAX, query_output.before);
-		EXPECT_EQ(UINT64_MAX, query_output.after);
-		ASSERT_EQ(0, ioctl(fds[i], MSHV_ROOT_HVCALL, &query));
-		EXPECT_EQ(0, query.status);
-		EXPECT_EQ(0, query.reps);
-		EXPECT_EQ(value, query_output.value);
-	}
+	ret = ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	ASSERT_EQ(0, query.status);
+	ASSERT_EQ(0, query.reps);
+	ASSERT_EQ(self->child_privileges, query_output.value);
+	request.in_ptr = (uintptr_t)&input;
+	expected_request = request;
+	expected_request.status = MSHV_TEST_STATUS_INVALID_PARAMETER;
+	query_output.value = ~self->child_privileges;
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_ROOT_HVCALL,
+			   &request, EINVAL);
+	EXPECT_EQ(MSHV_TEST_STATUS_INVALID_PARAMETER, request.status);
+	EXPECT_EQ(0, request.reps);
+	EXPECT_EQ(0, memcmp(&expected_request, &request, sizeof(request)));
+	EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
+	EXPECT_EQ(~self->child_privileges, query_output.value);
+	EXPECT_EQ(UINT64_MAX, query_output.before);
+	EXPECT_EQ(UINT64_MAX, query_output.after);
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
+	EXPECT_EQ(0, query.status);
+	EXPECT_EQ(0, query.reps);
+	EXPECT_EQ(self->child_privileges, query_output.value);
 }
 
 /*
@@ -1825,7 +1819,7 @@ TEST_F(mshv_hvcall, hvcall_error_status)
  * partition fd must succeed and change readback. Restore the initial value.
  * This checks async-capable call routing, not forced CALL_PENDING delivery.
  */
-TEST_F(mshv_hvcall, hvcall_async_context)
+TEST_F(mshv_hvcall, async_context)
 {
 	struct mshv_test_hvcall_property query_input = {
 		.partition_id = UINT64_MAX,
@@ -1834,8 +1828,13 @@ TEST_F(mshv_hvcall, hvcall_async_context)
 	struct mshv_test_hvcall_output query_output = {
 		.before = UINT64_MAX, .after = UINT64_MAX,
 	};
-	struct mshv_root_hvcall query = hvcall_property_query(&query_input,
-							    &query_output.value);
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
 	struct {
 		struct mshv_test_hvcall_property property;
 		__u64 value;
@@ -1851,7 +1850,7 @@ TEST_F(mshv_hvcall, hvcall_async_context)
 		.in_sz = sizeof(input),
 		.in_ptr = (uintptr_t)&input,
 	};
-	const struct mshv_root_hvcall original = request;
+	const struct mshv_root_hvcall original_request = request;
 	__u64 previous;
 	int ret;
 
@@ -1873,7 +1872,7 @@ TEST_F(mshv_hvcall, hvcall_async_context)
 		input.value = MSHV_TEST_MSR_READ_ZERO;
 	original_input = input;
 	expect_ioctl_errno(_metadata, self->vp_fd, MSHV_ROOT_HVCALL, &request, EINVAL);
-	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
+	EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
 	EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
 	query_output.value = ~previous;
 	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
@@ -1883,7 +1882,7 @@ TEST_F(mshv_hvcall, hvcall_async_context)
 		TH_LOG("MSR-action set: status=%#x errno=%d", request.status, errno);
 	EXPECT_EQ(0, request.status);
 	EXPECT_EQ(0, request.reps);
-	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
+	EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
 	EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
 	query_output.value = ~input.value;
 	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
@@ -1894,11 +1893,561 @@ TEST_F(mshv_hvcall, hvcall_async_context)
 	EXPECT_EQ(UINT64_MAX, query_output.after);
 
 	input.value = previous;
-	request = original;
+	request = original_request;
 	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &request));
 	query_output.value = ~previous;
 	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &query));
 	EXPECT_EQ(previous, query_output.value);
+}
+
+static void hvcall_expect_root_property(struct __test_metadata *_metadata,
+				       int ret, int error,
+				       const struct mshv_root_hvcall *query,
+				       const struct mshv_test_hvcall_output *output,
+				       __u64 privileges)
+{
+	if (ret == -1 && error == EIO &&
+	    query->status == MSHV_TEST_STATUS_ACCESS_DENIED) {
+		EXPECT_EQ(~privileges, output->value);
+	} else {
+		ASSERT_EQ(0, ret)
+			TH_LOG("root query: status=%#x errno=%d", query->status, error);
+		EXPECT_EQ(0, query->status);
+		EXPECT_EQ(privileges, output->value);
+	}
+	EXPECT_EQ(0, query->reps);
+	EXPECT_EQ(UINT64_MAX, output->before);
+	EXPECT_EQ(UINT64_MAX, output->after);
+}
+
+/*
+ * With host privileges read from CPUID, a root-device property query must
+ * return that value or EIO/ACCESS_DENIED if self-querying is restricted.
+ * A denial must not write output; only status may change in the request.
+ * Input and output guards must survive in either case.
+ */
+TEST_F(mshv_hvcall, root_property_readback)
+{
+	struct mshv_test_hvcall_property query_input = {
+		.partition_id = UINT64_MAX,
+		.property_code = MSHV_TEST_PROPERTY_PRIVILEGES,
+	};
+	struct mshv_test_hvcall_output query_output = {
+		.before = UINT64_MAX, .after = UINT64_MAX,
+		.value = ~self->root_privileges,
+	};
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	const struct mshv_root_hvcall original_request = query;
+	struct mshv_root_hvcall expected_request = original_request;
+	int ret;
+
+	ret = ioctl(self->root_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	hvcall_expect_root_property(_metadata, ret, errno, &query, &query_output,
+				    self->root_privileges);
+	expected_request.status = query.status;
+	EXPECT_EQ(0, memcmp(&expected_request, &query, sizeof(query)));
+	EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+}
+
+/*
+ * With an allowlisted root property query, reject one bad request field at
+ * a time with EINVAL and unchanged buffers. A restored query on the root fd
+ * must return host privileges or explicit access denial, not a driver error.
+ */
+TEST_F(mshv_hvcall, root_validation)
+{
+	struct mshv_test_hvcall_property query_input = {
+		.partition_id = UINT64_MAX,
+		.property_code = MSHV_TEST_PROPERTY_PRIVILEGES,
+	};
+	struct mshv_test_hvcall_output query_output = {
+		.before = UINT64_MAX, .after = UINT64_MAX,
+		.value = ~self->root_privileges,
+	};
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	const struct mshv_root_hvcall original_request = query;
+	struct mshv_root_hvcall expected_request = original_request;
+	struct mshv_test_hvcall_validation_case
+		cases[MSHV_TEST_HVCALL_INVALID_FIELDS + sizeof(query.rsvd)];
+	size_t i;
+	int ret;
+
+	hvcall_build_validation_cases(&query, cases);
+
+	ret = ioctl(self->root_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	hvcall_expect_root_property(_metadata, ret, errno, &query, &query_output,
+				    self->root_privileges);
+	expected_request.status = query.status;
+	EXPECT_EQ(0, memcmp(&expected_request, &query, sizeof(query)));
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct mshv_root_hvcall request = cases[i].request;
+
+		TH_LOG("validation case=%s", cases[i].name);
+		query_output.value = ~self->root_privileges;
+		expect_ioctl_errno(_metadata, self->root_fd, MSHV_ROOT_HVCALL,
+				   &request, EINVAL);
+		EXPECT_EQ(0, memcmp(&cases[i].request, &request, sizeof(request)));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->root_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		query.status = 0;
+		ret = ioctl(self->root_fd, MSHV_ROOT_HVCALL, &query);
+		hvcall_expect_root_property(_metadata, ret, errno, &query, &query_output,
+					    self->root_privileges);
+		expected_request.status = query.status;
+		EXPECT_EQ(0, memcmp(&expected_request, &query, sizeof(query)));
+	}
+}
+
+/*
+ * With a root property query that succeeds or reports access denial,
+ * unreadable outer requests and non-NULL unreadable nested input must
+ * instead return EFAULT without changing readable prefixes or output.
+ * Restored queries use the root fd again and must reach the hypervisor.
+ */
+TEST_F(mshv_hvcall, root_input_faults)
+{
+	struct mshv_test_hvcall_property query_input = {
+		.partition_id = UINT64_MAX,
+		.property_code = MSHV_TEST_PROPERTY_PRIVILEGES,
+	};
+	struct mshv_test_hvcall_output query_output = {
+		.before = UINT64_MAX, .after = UINT64_MAX,
+		.value = ~self->root_privileges,
+	};
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	const struct mshv_root_hvcall original_request = query;
+	struct mshv_root_hvcall expected_request = original_request;
+	const size_t request_prefix_size = sizeof(query) - 1;
+	const size_t input_prefix_size = sizeof(original_input) - 1;
+	void *unreadable_page = self->scratch + MSHV_HV_PAGE_SIZE;
+	void *truncated_request = self->scratch + MSHV_HV_PAGE_SIZE - request_prefix_size;
+	void *truncated_input = self->scratch + MSHV_HV_PAGE_SIZE - input_prefix_size;
+	const struct mshv_test_hvcall_fault request_faults[] = {
+		{ "null_request", NULL },
+		{ "unreadable_request", unreadable_page },
+		{ "truncated_request", truncated_request },
+	};
+	const struct mshv_test_hvcall_fault input_faults[] = {
+		{ "unreadable_input", unreadable_page },
+		{ "truncated_input", truncated_input },
+	};
+	size_t i;
+	int ret;
+
+	ret = ioctl(self->root_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	hvcall_expect_root_property(_metadata, ret, errno, &query, &query_output,
+				    self->root_privileges);
+	expected_request.status = query.status;
+	EXPECT_EQ(0, memcmp(&expected_request, &query, sizeof(query)));
+	for (i = 0; i < ARRAY_SIZE(request_faults); i++) {
+		TH_LOG("input fault=%s", request_faults[i].name);
+		query.status = 0;
+		memcpy(truncated_request, &query, request_prefix_size);
+		query_output.value = ~self->root_privileges;
+		expect_ioctl_errno(_metadata, self->root_fd, MSHV_ROOT_HVCALL,
+				   request_faults[i].address, EFAULT);
+		EXPECT_EQ(0, memcmp(truncated_request, &query, request_prefix_size));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->root_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		ret = ioctl(self->root_fd, MSHV_ROOT_HVCALL, &query);
+		hvcall_expect_root_property(_metadata, ret, errno, &query, &query_output,
+					    self->root_privileges);
+		expected_request.status = query.status;
+		EXPECT_EQ(0, memcmp(&expected_request, &query, sizeof(query)));
+	}
+	for (i = 0; i < ARRAY_SIZE(input_faults); i++) {
+		struct mshv_root_hvcall request = original_request;
+		struct mshv_root_hvcall original_fault_request;
+
+		TH_LOG("input fault=%s", input_faults[i].name);
+		request.in_ptr = (uintptr_t)input_faults[i].address;
+		original_fault_request = request;
+		memcpy(truncated_input, &original_input, input_prefix_size);
+		query_output.value = ~self->root_privileges;
+		expect_ioctl_errno(_metadata, self->root_fd, MSHV_ROOT_HVCALL, &request, EFAULT);
+		EXPECT_EQ(0, memcmp(&original_fault_request, &request, sizeof(request)));
+		EXPECT_EQ(0, memcmp(truncated_input, &original_input, input_prefix_size));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->root_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		query.status = 0;
+		ret = ioctl(self->root_fd, MSHV_ROOT_HVCALL, &query);
+		hvcall_expect_root_property(_metadata, ret, errno, &query, &query_output,
+					    self->root_privileges);
+		expected_request.status = query.status;
+		EXPECT_EQ(0, memcmp(&expected_request, &query, sizeof(query)));
+	}
+}
+
+/*
+ * With an idle child VP containing a known RAX value, GET_VP_REGISTERS must
+ * succeed on the partition fd but be rejected by the root-fd allowlist.
+ * Root rejection must preserve request, input and output; the same request
+ * must still succeed when sent back through the partition fd.
+ */
+TEST_F(mshv_hvcall, root_rejects_vp_registers)
+{
+	struct mshv_test_hvcall_registers input = {
+		.partition_id = UINT64_MAX,
+		.names = { MSHV_TEST_REG_RAX },
+	};
+	const struct mshv_test_hvcall_registers original_input = input;
+	struct mshv_test_hvcall_reg_value output = { UINT64_MAX, UINT64_MAX };
+	struct mshv_root_hvcall request = {
+		.code = MSHV_TEST_HVCALL_GET_REGISTERS,
+		.reps = 1,
+		.in_sz = offsetof(typeof(input), names) + sizeof(input.names[0]),
+		.out_sz = sizeof(output),
+		.in_ptr = (uintptr_t)&input,
+		.out_ptr = (uintptr_t)&output,
+	};
+	const struct mshv_root_hvcall original_request = request;
+	int ret;
+
+	ret = ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &request);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", request.status, errno);
+	ASSERT_EQ(MSHV_TEST_HVCALL_RAX, output.low);
+	ASSERT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
+	output.low = UINT64_MAX;
+	output.high = UINT64_MAX;
+	expect_ioctl_errno(_metadata, self->root_fd, MSHV_ROOT_HVCALL, &request, EINVAL);
+	EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
+	EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
+	EXPECT_EQ(UINT64_MAX, output.low);
+	EXPECT_EQ(UINT64_MAX, output.high);
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_ROOT_HVCALL, &request));
+	EXPECT_EQ(MSHV_TEST_HVCALL_RAX, output.low);
+	EXPECT_EQ(0, request.status);
+	EXPECT_EQ(1, request.reps);
+}
+
+/*
+ * With an idle child VP, a VP-fd property query must return its owning
+ * partition's privileges, matching the legacy query. Status and reps must
+ * be zero, and the request, input and output guards must remain unchanged.
+ */
+TEST_F(mshv_hvcall, vp_property_readback)
+{
+	struct mshv_test_hvcall_property query_input = {
+		.partition_id = UINT64_MAX,
+		.property_code = MSHV_TEST_PROPERTY_PRIVILEGES,
+	};
+	struct mshv_test_hvcall_output query_output = {
+		.before = UINT64_MAX, .after = UINT64_MAX,
+	};
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	const struct mshv_root_hvcall original_request = query;
+	int ret;
+
+	/* Invert the expected_request privileges to detect improper handling. */
+	query_output.value = ~self->child_privileges;
+	ret = ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	EXPECT_EQ(0, query.status);
+	EXPECT_EQ(0, query.reps);
+	EXPECT_EQ(self->child_privileges, query_output.value);
+	EXPECT_EQ(UINT64_MAX, query_output.before);
+	EXPECT_EQ(UINT64_MAX, query_output.after);
+	EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+	EXPECT_EQ(0, memcmp(&original_request, &query, sizeof(query)));
+}
+
+/*
+ * With an idle child VP and a valid VP-fd property query, reject one bad
+ * request field at a time with EINVAL and unchanged buffers. A restored
+ * query on the same VP fd must still return its partition's privileges.
+ */
+TEST_F(mshv_hvcall, vp_validation)
+{
+	struct mshv_test_hvcall_property query_input = {
+		.partition_id = UINT64_MAX,
+		.property_code = MSHV_TEST_PROPERTY_PRIVILEGES,
+	};
+	struct mshv_test_hvcall_output query_output = {
+		.before = UINT64_MAX, .after = UINT64_MAX,
+	};
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	struct mshv_test_hvcall_validation_case
+		cases[MSHV_TEST_HVCALL_INVALID_FIELDS + sizeof(query.rsvd)];
+	size_t i;
+	int ret;
+
+	hvcall_build_validation_cases(&query, cases);
+
+	ret = ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	ASSERT_EQ(0, query.status);
+	ASSERT_EQ(0, query.reps);
+	ASSERT_EQ(self->child_privileges, query_output.value);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct mshv_root_hvcall request = cases[i].request;
+
+		TH_LOG("validation case=%s", cases[i].name);
+		query_output.value = ~self->child_privileges;
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_ROOT_HVCALL,
+				   &request, EINVAL);
+		EXPECT_EQ(0, memcmp(&cases[i].request, &request, sizeof(request)));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->child_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query));
+		EXPECT_EQ(0, query.status);
+		EXPECT_EQ(0, query.reps);
+		EXPECT_EQ(self->child_privileges, query_output.value);
+	}
+}
+
+/*
+ * With a valid child property query, the VP fd must return EFAULT for
+ * unreadable outer requests and non-NULL unreadable nested input. Readable
+ * prefixes, input and output guards must survive; each restored query on
+ * the same VP fd must succeed.
+ */
+TEST_F(mshv_hvcall, vp_input_faults)
+{
+	struct mshv_test_hvcall_property query_input = {
+		.partition_id = UINT64_MAX,
+		.property_code = MSHV_TEST_PROPERTY_PRIVILEGES,
+	};
+	struct mshv_test_hvcall_output query_output = {
+		.before = UINT64_MAX, .after = UINT64_MAX,
+	};
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	const struct mshv_test_hvcall_property original_input = query_input;
+	const size_t request_prefix_size = sizeof(query) - 1;
+	const size_t input_prefix_size = sizeof(original_input) - 1;
+	void *unreadable_page = self->scratch + MSHV_HV_PAGE_SIZE;
+	void *truncated_request = self->scratch + MSHV_HV_PAGE_SIZE - request_prefix_size;
+	void *truncated_input = self->scratch + MSHV_HV_PAGE_SIZE - input_prefix_size;
+	const struct mshv_test_hvcall_fault request_faults[] = {
+		{ "null_request", NULL },
+		{ "unreadable_request", unreadable_page },
+		{ "truncated_request", truncated_request },
+	};
+	const struct mshv_test_hvcall_fault input_faults[] = {
+		{ "unreadable_input", unreadable_page },
+		{ "truncated_input", truncated_input },
+	};
+	size_t i;
+	int ret;
+
+	ret = ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	ASSERT_EQ(0, query.status);
+	ASSERT_EQ(0, query.reps);
+	ASSERT_EQ(self->child_privileges, query_output.value);
+	for (i = 0; i < ARRAY_SIZE(request_faults); i++) {
+		TH_LOG("input fault=%s", request_faults[i].name);
+		memcpy(truncated_request, &query, request_prefix_size);
+		query_output.value = ~self->child_privileges;
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_ROOT_HVCALL,
+				   request_faults[i].address, EFAULT);
+		EXPECT_EQ(0, memcmp(truncated_request, &query, request_prefix_size));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->child_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query));
+		EXPECT_EQ(0, query.status);
+		EXPECT_EQ(0, query.reps);
+		EXPECT_EQ(self->child_privileges, query_output.value);
+	}
+	for (i = 0; i < ARRAY_SIZE(input_faults); i++) {
+		struct mshv_root_hvcall request = query;
+		struct mshv_root_hvcall original_request;
+
+		TH_LOG("input fault=%s", input_faults[i].name);
+		request.in_ptr = (uintptr_t)input_faults[i].address;
+		original_request = request;
+		memcpy(truncated_input, &original_input, input_prefix_size);
+		query_output.value = ~self->child_privileges;
+		expect_ioctl_errno(_metadata, self->vp_fd, MSHV_ROOT_HVCALL, &request, EFAULT);
+		EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
+		EXPECT_EQ(0, memcmp(truncated_input, &original_input, input_prefix_size));
+		EXPECT_EQ(0, memcmp(&original_input, &query_input, sizeof(original_input)));
+		EXPECT_EQ(~self->child_privileges, query_output.value);
+		EXPECT_EQ(UINT64_MAX, query_output.before);
+		EXPECT_EQ(UINT64_MAX, query_output.after);
+		ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query));
+		EXPECT_EQ(0, query.status);
+		EXPECT_EQ(0, query.reps);
+		EXPECT_EQ(self->child_privileges, query_output.value);
+	}
+}
+
+/*
+ * With an idle VP containing known RAX/RSP values, repeated reads through
+ * its VP fd must return all 1, 2 or 256 values and the exact completed count.
+ * The largest output fills a page; every output ends at a guard page.
+ * Input and request bytes must remain unchanged.
+ */
+TEST_F(mshv_hvcall, vp_repetitions)
+{
+	const __u16 counts[] = { 1, 2, MSHV_TEST_HVCALL_MAX_REGS };
+	const __u64 values[] = { MSHV_TEST_HVCALL_RAX, MSHV_TEST_HVCALL_RSP };
+	const __u32 names[] = { MSHV_TEST_REG_RAX, MSHV_TEST_REG_RSP };
+	struct mshv_test_hvcall_registers input = { .partition_id = UINT64_MAX };
+	struct mshv_test_hvcall_registers original_input;
+	size_t i, j;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(input.names); i++)
+		input.names[i] = names[i % ARRAY_SIZE(names)];
+	original_input = input;
+	for (i = 0; i < ARRAY_SIZE(counts); i++) {
+		const size_t size = counts[i] * sizeof(struct mshv_test_hvcall_reg_value);
+		struct mshv_test_hvcall_reg_value *output =
+			(void *)(self->scratch + MSHV_HV_PAGE_SIZE - size);
+		struct mshv_root_hvcall request = {
+			.code = MSHV_TEST_HVCALL_GET_REGISTERS,
+			.reps = counts[i],
+			.in_sz = offsetof(typeof(input), names) +
+				 counts[i] * sizeof(input.names[0]),
+			.out_sz = size,
+			.in_ptr = (uintptr_t)&input,
+			.out_ptr = (uintptr_t)output,
+		};
+		const struct mshv_root_hvcall original_request = request;
+
+		memset(self->scratch, MSHV_TEST_POISON_BYTE, MSHV_HV_PAGE_SIZE);
+		ret = ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &request);
+		if (ret < 0 && errno == ENOTTY)
+			SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+		ASSERT_EQ(0, ret)
+			TH_LOG("count=%u status=%#x completed=%u errno=%d",
+			       counts[i], request.status, request.reps, errno);
+		EXPECT_EQ(0, request.status);
+		ASSERT_EQ(counts[i], request.reps);
+		for (j = 0; j < counts[i]; j++)
+			EXPECT_EQ(values[j % ARRAY_SIZE(values)], output[j].low);
+		EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
+		EXPECT_EQ(0, memcmp(&original_request, &request, sizeof(request)));
+		if (size < MSHV_HV_PAGE_SIZE)
+			EXPECT_EQ(MSHV_TEST_POISON_BYTE,
+				  self->scratch[MSHV_HV_PAGE_SIZE - size - 1]);
+	}
+}
+
+/*
+ * With an idle child VP, submit UINT32_MAX as a malformed property selector
+ * on its VP fd. Require EINVAL plus hypervisor INVALID_PARAMETER, status-only
+ * request copyback and untouched input/output. A fresh query on the same
+ * VP fd must still return its partition's privileges.
+ */
+TEST_F(mshv_hvcall, vp_error_status)
+{
+	struct mshv_test_hvcall_property query_input = {
+		.partition_id = UINT64_MAX,
+		.property_code = MSHV_TEST_PROPERTY_PRIVILEGES,
+	};
+	struct mshv_test_hvcall_output query_output = {
+		.before = UINT64_MAX, .after = UINT64_MAX,
+	};
+	struct mshv_root_hvcall query = {
+		.code = MSHV_TEST_HVCALL_GET_PROPERTY,
+		.in_sz = sizeof(query_input),
+		.out_sz = sizeof(query_output.value),
+		.in_ptr = (uintptr_t)&query_input,
+		.out_ptr = (uintptr_t)&query_output.value,
+	};
+	struct mshv_test_hvcall_property input = {
+		.partition_id = UINT64_MAX,
+		.property_code = UINT32_MAX,
+	};
+	const struct mshv_test_hvcall_property original_input = input;
+	struct mshv_root_hvcall request = query;
+	struct mshv_root_hvcall expected_request;
+	int ret;
+
+	ret = ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query);
+	if (ret < 0 && errno == ENOTTY)
+		SKIP(return, "MSHV_ROOT_HVCALL is unavailable");
+	ASSERT_EQ(0, ret)
+		TH_LOG("status=%#x errno=%d", query.status, errno);
+	ASSERT_EQ(0, query.status);
+	ASSERT_EQ(0, query.reps);
+	ASSERT_EQ(self->child_privileges, query_output.value);
+	request.in_ptr = (uintptr_t)&input;
+	expected_request = request;
+	expected_request.status = MSHV_TEST_STATUS_INVALID_PARAMETER;
+	query_output.value = ~self->child_privileges;
+	expect_ioctl_errno(_metadata, self->vp_fd, MSHV_ROOT_HVCALL, &request, EINVAL);
+	EXPECT_EQ(MSHV_TEST_STATUS_INVALID_PARAMETER, request.status);
+	EXPECT_EQ(0, request.reps);
+	EXPECT_EQ(0, memcmp(&expected_request, &request, sizeof(request)));
+	EXPECT_EQ(0, memcmp(&original_input, &input, sizeof(input)));
+	EXPECT_EQ(~self->child_privileges, query_output.value);
+	EXPECT_EQ(UINT64_MAX, query_output.before);
+	EXPECT_EQ(UINT64_MAX, query_output.after);
+	ASSERT_EQ(0, ioctl(self->vp_fd, MSHV_ROOT_HVCALL, &query));
+	EXPECT_EQ(0, query.status);
+	EXPECT_EQ(0, query.reps);
+	EXPECT_EQ(self->child_privileges, query_output.value);
 }
 
 #define MSHV_TEST_CPUID_XSAVE	(1U << 26)
