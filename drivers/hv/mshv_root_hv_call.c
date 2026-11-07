@@ -215,9 +215,9 @@ static int hv_pre_commit_gpa(u64 pt_id, u64 gfn, u64 num_pages)
 
 		local_irq_save(irq_flags);
 		input_page = *this_cpu_ptr(hyperv_pcpu_input_arg);
+		memset(input_page, 0, sizeof(*input_page));
 
 		input_page->partition_id = pt_id;
-		input_page->flags = 0;
 		input_page->target_gpa_base = gfn;
 
 		status = hv_do_rep_hypercall(HVCALL_PRECOMMIT_GPA_PAGES,
