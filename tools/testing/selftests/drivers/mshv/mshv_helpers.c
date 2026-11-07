@@ -239,24 +239,17 @@ int mshv_test_vm_init(struct mshv_test_vm *vm, int mshv_fd)
 	return vm->partition_fd < 0 ? -1 : 0;
 }
 
-/*
- * Load a test program into the guest's memory at the specified GPA.
- */
-int mshv_test_vm_load_program(struct mshv_test_vm *vm,
-			      const struct mshv_test_program *program,
-			      __u64 code_gpa)
+int mshv_test_vm_load_code(struct mshv_test_vm *vm)
 {
+	const size_t code_size = mshv_guest_code_end - mshv_guest_code_start;
 	struct mshv_user_mem_region mem = {
 		.size = MSHV_HV_PAGE_SIZE,
-		.guest_pfn = code_gpa / MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_CODE_GPA / MSHV_HV_PAGE_SIZE,
 		.flags = 1U << MSHV_SET_MEM_BIT_EXECUTABLE,
 	};
 	int saved_errno;
 
-	if (!program->size || program->size > mem.size ||
-	    code_gpa >= MSHV_TEST_REAL_MODE_LOW_MEM_LIMIT ||
-	    code_gpa % MSHV_HV_PAGE_SIZE ||
-	    vm->code != MAP_FAILED) {
+	if (!code_size || code_size > mem.size || vm->code != MAP_FAILED) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -264,7 +257,7 @@ int mshv_test_vm_load_program(struct mshv_test_vm *vm,
 			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (vm->code == MAP_FAILED)
 		return -1;
-	memcpy(vm->code, program->start, program->size);
+	memcpy(vm->code, mshv_guest_code_start, code_size);
 	mem.userspace_addr = (uintptr_t)vm->code;
 	if (ioctl(vm->partition_fd, MSHV_SET_GUEST_MEMORY, &mem)) {
 		saved_errno = errno;
@@ -273,7 +266,6 @@ int mshv_test_vm_load_program(struct mshv_test_vm *vm,
 		errno = saved_errno;
 		return -1;
 	}
-	vm->code_gpa = code_gpa;
 	return 0;
 }
 

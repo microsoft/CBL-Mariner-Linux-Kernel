@@ -2477,7 +2477,8 @@ static void cpuid_run_guest(struct __test_metadata *_metadata, int vp_fd,
 		.ecx = MSHV_TEST_POISON_U32,
 		.edx = MSHV_TEST_POISON_U32,
 	};
-	ASSERT_EQ(0, mshv_test_vp_run_at(vp_fd, MSHV_TEST_CODE_GPA, &run, &step))
+	ASSERT_EQ(0, mshv_test_vp_run_at(vp_fd, MSHV_TEST_START_CODE(mshv_guest_cpuid_start),
+				       &run, &step))
 		TH_LOG("CPUID leaf=%#x index=%#x at %s: %s",
 		       function, index, step, strerror(errno));
 	memcpy(&message_type, run.msg_buf, sizeof(message_type));
@@ -2580,10 +2581,6 @@ FIXTURE(mshv_cpuid) {
 
 FIXTURE_SETUP(mshv_cpuid)
 {
-	const struct mshv_test_program program = {
-		.start = mshv_guest_cpuid_start,
-		.size = mshv_guest_cpuid_end - mshv_guest_cpuid_start,
-	};
 	struct mshv_create_vp create = { .vp_index = 0 };
 
 	self->fd = -1;
@@ -2595,7 +2592,7 @@ FIXTURE_SETUP(mshv_cpuid)
 	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
 		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
-	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_load_code(&self->vm));
 	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
 	self->memory.region = (struct mshv_user_mem_region) {
 		.size = MSHV_HV_PAGE_SIZE,
@@ -2606,7 +2603,8 @@ FIXTURE_SETUP(mshv_cpuid)
 	self->control = self->memory.addr;
 	self->vp_fd = ioctl(self->vm.partition_fd, MSHV_CREATE_VP, &create);
 	ASSERT_GE(self->vp_fd, 0);
-	ASSERT_EQ(0, mshv_test_vp_setup(self->vp_fd, MSHV_TEST_CODE_GPA,
+	ASSERT_EQ(0, mshv_test_vp_setup(self->vp_fd,
+				       MSHV_TEST_START_CODE(mshv_guest_cpuid_start),
 				      MSHV_TEST_CONTROL_GPA))
 		TH_LOG("initializing CPUID VP: %s", strerror(errno));
 	self->scratch = mmap(NULL, 2 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
@@ -3137,9 +3135,9 @@ static void ioeventfd_run_guest(struct __test_metadata *_metadata,
 	struct mshv_test_vp *vp = runner->vp;
 	struct mshv_test_ioeventfd_control *control = (void *)vp->control;
 	const __u32 value = control->value;
-	const size_t rip = entry - mshv_guest_ioeventfd_start;
+	const size_t rip = MSHV_TEST_CODE_OFFSET(entry);
 
-	ASSERT_EQ(0, mshv_test_vp_set_entry(vp->fd, MSHV_TEST_CODE_GPA + rip));
+	ASSERT_EQ(0, mshv_test_vp_set_entry(vp->fd, MSHV_TEST_START_CODE(entry)));
 	ASSERT_EQ(0, mshv_test_vp_run_start(runner, vp));
 	ASSERT_EQ(0, mshv_test_vp_run_wait_done(runner, MSHV_TEST_IOEVENTFD_TIMEOUT_MS))
 		TH_LOG("waiting for IOEVENTFD guest at RIP %#zx: %s", rip, strerror(errno));
@@ -3161,7 +3159,7 @@ static void ioeventfd_expect_completion(struct __test_metadata *_metadata,
 
 	mshv_test_expect_io(_metadata, runner->vp, &runner->exit);
 	ASSERT_EQ(0, ioctl(runner->vp->fd, MSHV_GET_VP_REGISTERS, &args));
-	EXPECT_EQ((__u64)(mshv_guest_ioeventfd_exit - mshv_guest_ioeventfd_start),
+	EXPECT_EQ(MSHV_TEST_CODE_OFFSET(mshv_guest_ioeventfd_exit),
 		  regs[0].value.reg64);
 	EXPECT_EQ((__u64)MSHV_TEST_CODE_GPA, regs[1].value.segment.base);
 }
@@ -3182,7 +3180,7 @@ static void ioeventfd_expect_fault(struct __test_metadata *_metadata,
 	EXPECT_EQ(MSHV_TEST_ACCESS_WRITE, memory.payload.access_type);
 	EXPECT_EQ((__u64)MSHV_TEST_IOEVENTFD_GPA, memory.payload.gpa);
 	EXPECT_EQ((__u64)MSHV_TEST_CODE_GPA, memory.payload.cs.base);
-	EXPECT_EQ((__u64)(store - mshv_guest_ioeventfd_start), memory.payload.rip);
+	EXPECT_EQ(MSHV_TEST_CODE_OFFSET(store), memory.payload.rip);
 	EXPECT_EQ(runner->vp->expected_exits, runner->vp->control->exits);
 }
 
@@ -3220,11 +3218,6 @@ FIXTURE(mshv_ioeventfd) {
 
 FIXTURE_SETUP(mshv_ioeventfd)
 {
-	const struct mshv_test_program program = {
-		.start = mshv_guest_ioeventfd_start,
-		.size = mshv_guest_ioeventfd_end - mshv_guest_ioeventfd_start,
-	};
-
 	self->fd = -1;
 	self->assigned = false;
 	self->request = (struct mshv_user_ioeventfd) {
@@ -3239,10 +3232,11 @@ FIXTURE_SETUP(mshv_ioeventfd)
 	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
 		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
-	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_load_code(&self->vm));
 	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
 	ASSERT_EQ(0, mshv_test_vp_init(&self->vp, &self->vm, 0,
-				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+				      MSHV_TEST_START_CODE(mshv_guest_ioeventfd_start),
+				      MSHV_TEST_CONTROL_GPA));
 	self->runner.vp = &self->vp;
 	self->control = (void *)self->vp.control;
 	self->control->value = MSHV_TEST_IOEVENTFD_WRITE_VALUE;
@@ -3483,7 +3477,7 @@ static void mshv_test_expect_interrupt(struct __test_metadata *_metadata,
 		TH_LOG("interrupt RUN failed: %s", strerror(runner->error));
 	mshv_test_expect_io(_metadata, vp, &runner->exit);
 	ASSERT_EQ(0, ioctl(vp->fd, MSHV_GET_VP_REGISTERS, &args));
-	EXPECT_EQ((__u64)(mshv_guest_interrupt_exit - mshv_guest_interrupt_start),
+	EXPECT_EQ(MSHV_TEST_CODE_OFFSET(mshv_guest_interrupt_exit),
 		  regs[0].value.reg64);
 	EXPECT_EQ((__u64)MSHV_TEST_CODE_GPA, regs[1].value.segment.base);
 	EXPECT_EQ(1U, control->loop.started);
@@ -3507,10 +3501,6 @@ FIXTURE(mshv_interrupt) {
 
 FIXTURE_SETUP(mshv_interrupt)
 {
-	const struct mshv_test_program program = {
-		.start = mshv_guest_interrupt_start,
-		.size = mshv_guest_interrupt_end - mshv_guest_interrupt_start,
-	};
 	struct mshv_test_ivt_entry *ivt;
 	const char *step;
 	size_t i;
@@ -3528,7 +3518,7 @@ FIXTURE_SETUP(mshv_interrupt)
 	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
 		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
-	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_load_code(&self->vm));
 	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
 	self->ivt.region = (struct mshv_user_mem_region) {
 		.size = MSHV_HV_PAGE_SIZE,
@@ -3538,12 +3528,13 @@ FIXTURE_SETUP(mshv_interrupt)
 	ivt = self->ivt.addr;
 	for (i = 0; i < MSHV_TEST_IVT_ENTRIES; i++) {
 		ivt[i].segment = MSHV_TEST_CODE_GPA >> 4;
-		ivt[i].offset = mshv_guest_interrupt_unexpected - mshv_guest_interrupt_start;
+		ivt[i].offset = MSHV_TEST_CODE_OFFSET(mshv_guest_interrupt_unexpected);
 	}
 	ivt[MSHV_TEST_INTERRUPT_VECTOR].offset =
-		mshv_guest_interrupt_handler - mshv_guest_interrupt_start;
+		MSHV_TEST_CODE_OFFSET(mshv_guest_interrupt_handler);
 	ASSERT_EQ(0, mshv_test_vp_init(&self->vp, &self->vm, 0,
-				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+				      MSHV_TEST_START_CODE(mshv_guest_interrupt_start),
+				      MSHV_TEST_CONTROL_GPA));
 	self->control = (void *)self->vp.control;
 	self->control->vector = MSHV_TEST_POISON_U32;
 	ret = mshv_test_vp_setup_interrupts(self->vp.fd, MSHV_TEST_IVT_GPA,
@@ -3864,7 +3855,7 @@ static void msr_new_vp(struct __test_metadata *_metadata,
 	*vp_fd = ioctl(vm->partition_fd, MSHV_CREATE_VP, &create);
 	ASSERT_GE(*vp_fd, 0)
 		TH_LOG("creating MSR VP%u: %s", *vp_index, strerror(errno));
-	ASSERT_EQ(0, mshv_test_vp_setup(*vp_fd, MSHV_TEST_CODE_GPA,
+	ASSERT_EQ(0, mshv_test_vp_setup(*vp_fd, MSHV_TEST_START_CODE(mshv_guest_msr_read),
 				      MSHV_TEST_CONTROL_GPA))
 		TH_LOG("initializing MSR VP%u: %s", *vp_index, strerror(errno));
 }
@@ -3891,8 +3882,7 @@ static bool msr_run_guest(struct __test_metadata *_metadata,
 		.result_low = MSHV_TEST_POISON_U32,
 		.result_high = MSHV_TEST_POISON_U32_ALT,
 	};
-	ASSERT_EQ(0, mshv_test_vp_run_at(vp_fd, MSHV_TEST_CODE_GPA +
-				       (entry - mshv_guest_msr_start), &run, &step))
+	ASSERT_EQ(0, mshv_test_vp_run_at(vp_fd, MSHV_TEST_START_CODE(entry), &run, &step))
 		TH_LOG("VP%u %s MSR=%#x at %s: %s", vp_index,
 		       write ? "WRMSR" : "RDMSR", index, step, strerror(errno));
 	memcpy(&message, run.msg_buf, sizeof(message));
@@ -3901,7 +3891,7 @@ static bool msr_run_guest(struct __test_metadata *_metadata,
 		ASSERT_GE(message.payload_size, sizeof(message.payload));
 		ASSERT_EQ(MSHV_TEST_EXCEPTION_GP, message.payload.vector);
 		ASSERT_EQ((__u64)MSHV_TEST_CODE_GPA, message.payload.cs.base);
-		ASSERT_EQ((__u64)(instruction - mshv_guest_msr_start), message.payload.rip);
+		ASSERT_EQ(MSHV_TEST_CODE_OFFSET(instruction), message.payload.rip);
 		ASSERT_EQ(0U, message.payload.exception_info & 2U);
 		if (message.payload.exception_info & 1U)
 			ASSERT_EQ(0U, message.payload.error_code);
@@ -3953,10 +3943,6 @@ FIXTURE(mshv_msr) {
 
 FIXTURE_SETUP(mshv_msr)
 {
-	const struct mshv_test_program program = {
-		.start = mshv_guest_msr_start,
-		.size = mshv_guest_msr_end - mshv_guest_msr_start,
-	};
 	/* Candidates only: require both default policies to behave as documented. */
 	const __u32 candidates[] = { 0xdeadbeefU, 0x7fffffffU, 0xffffffffU };
 	const struct {
@@ -3982,7 +3968,7 @@ FIXTURE_SETUP(mshv_msr)
 	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
 		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
-	ASSERT_EQ(0, mshv_test_vm_load_program(&self->vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_load_code(&self->vm));
 	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
 	ret = mshv_test_vm_install_exception_intercept(&self->vm, MSHV_TEST_EXCEPTION_GP);
 	if (ret < 0 && errno == EOPNOTSUPP)
@@ -4206,23 +4192,23 @@ static const unsigned int mshv_gpa_lengths[] = { 1, 2, 4, 8, 16 };
 
 static void cow_setup_vp(struct __test_metadata *_metadata, int vp_fd)
 {
-	ASSERT_EQ(0, mshv_test_vp_setup(vp_fd, MSHV_HV_PAGE_SIZE, 0))
+	ASSERT_EQ(0, mshv_test_vp_setup(vp_fd, MSHV_TEST_START_CODE(mshv_guest_cow_start), 0))
 		TH_LOG("setting real-mode registers failed: %s", strerror(errno));
 }
 
 static void cow_run_guest(struct __test_metadata *_metadata, int vp_fd,
-				 __u64 rip, __u32 expected_type,
+				 const unsigned char *entry, __u32 expected_type,
 				 struct mshv_run_vp *run)
 {
 	__u32 message_type;
 	const char *step;
 
-	ASSERT_EQ(0, mshv_test_vp_run_at(vp_fd, MSHV_HV_PAGE_SIZE + rip, run, &step))
+	ASSERT_EQ(0, mshv_test_vp_run_at(vp_fd, MSHV_TEST_START_CODE(entry), run, &step))
 		TH_LOG("COW guest failed at %s: %s", step, strerror(errno));
 	memcpy(&message_type, run->msg_buf, sizeof(message_type));
 	ASSERT_EQ(expected_type, message_type)
 		TH_LOG("unexpected guest exit %#x at entry RIP %#llx",
-		       message_type, (unsigned long long)rip);
+		       message_type, (unsigned long long)MSHV_TEST_CODE_OFFSET(entry));
 }
 
 static void cow_expect_guest_value(struct __test_metadata *_metadata,
@@ -4235,7 +4221,7 @@ static void cow_expect_guest_value(struct __test_metadata *_metadata,
 	};
 	struct mshv_run_vp run;
 
-	cow_run_guest(_metadata, vp_fd, 0, MSHV_TEST_IO_INTERCEPT, &run);
+	cow_run_guest(_metadata, vp_fd, mshv_guest_cow_start, MSHV_TEST_IO_INTERCEPT, &run);
 	ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_REGISTERS, &args));
 	ASSERT_EQ(expected, (__u32)reg.value.reg64);
 }
@@ -4244,20 +4230,16 @@ static void gpa_prepare_write(struct __test_metadata *_metadata,
 				     struct mshv_test_vm *vm, int vp_fd,
 				     void *memory)
 {
-	const struct mshv_test_program program = {
-		.start = mshv_guest_cow_start,
-		.size = mshv_guest_cow_end - mshv_guest_cow_start,
-	};
 	const __u32 value = MSHV_TEST_COW_VALUE;
 	__u8 expected[MSHV_HV_PAGE_SIZE];
 	struct mshv_run_vp run;
 
 	memcpy(expected, memory, sizeof(expected));
 	memcpy(expected, &value, sizeof(value));
-	ASSERT_EQ(0, mshv_test_vm_load_program(vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_load_code(vm));
 	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(vm));
 	cow_run_guest(_metadata, vp_fd,
-		      mshv_guest_cow_write - mshv_guest_cow_start,
+		      mshv_guest_cow_write,
 		      MSHV_TEST_IO_INTERCEPT, &run);
 	ASSERT_EQ(0, memcmp(expected, memory, sizeof(expected)))
 		TH_LOG("guest write did not establish the expected GPA contents");
@@ -4309,7 +4291,8 @@ FIXTURE_SETUP(mshv_gpa)
 		((__u8 *)self->memory.addr)[i] = (i * 37 + i / 256 + 11) & 0xff;
 	self->vp_fd = ioctl(self->vm.partition_fd, MSHV_CREATE_VP, &create);
 	ASSERT_GE(self->vp_fd, 0);
-	ASSERT_EQ(0, mshv_test_vp_setup(self->vp_fd, MSHV_TEST_CODE_GPA, 0))
+	ASSERT_EQ(0, mshv_test_vp_setup(self->vp_fd,
+				       MSHV_TEST_START_CODE(mshv_guest_cow_start), 0))
 		TH_LOG("initializing GPA access VP: %s", strerror(errno));
 	self->scratch = mmap(NULL, 2 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
 			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -4861,16 +4844,10 @@ TEST_F_TIMEOUT(mshv_translate, translate_gva_permissions, 20)
 }
 
 /* Load the guest program into the VM and install I/O intercepts. */
-static void scrub_load_program(struct __test_metadata *_metadata,
-				      struct mshv_test_vm *vm, bool loop)
+static void scrub_load_code(struct __test_metadata *_metadata,
+			    struct mshv_test_vm *vm)
 {
-	struct mshv_test_program program = {
-		.start = loop ? mshv_guest_loop_start : mshv_guest_io_start,
-		.size = loop ? (size_t)(mshv_guest_loop_end - mshv_guest_loop_start) :
-			       (size_t)(mshv_guest_io_end - mshv_guest_io_start),
-	};
-
-	ASSERT_EQ(0, mshv_test_vm_load_program(vm, &program, MSHV_TEST_CODE_GPA));
+	ASSERT_EQ(0, mshv_test_vm_load_code(vm));
 	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(vm));
 }
 
@@ -4920,7 +4897,8 @@ static void scrub_stop_and_resume(struct __test_metadata *_metadata,
 	ASSERT_EQ(0, ioctl(vm->partition_fd, MSHV_SCRUB_PARTITION, 0));
 	__atomic_store_n(&vp->control->started, 0, __ATOMIC_RELEASE);
 	/* Keep stop set, so the restarted loop immediately exits through I/O. */
-	ASSERT_EQ(0, mshv_test_vp_setup(vp->fd, vm->code_gpa, vp->control_gpa));
+	ASSERT_EQ(0, mshv_test_vp_setup(vp->fd,
+			MSHV_TEST_START_CODE(mshv_guest_loop_start), vp->control_gpa));
 	ASSERT_EQ(0, mshv_test_vp_run(vp->fd, &exit));
 	mshv_test_expect_io(_metadata, vp, &exit);
 	ASSERT_EQ(1U, __atomic_load_n(&vp->control->started, __ATOMIC_ACQUIRE));
@@ -4974,14 +4952,16 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_empty, 20)
 {
 	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
 	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
-				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+				      MSHV_TEST_START_CODE(mshv_guest_io_start),
+				      MSHV_TEST_CONTROL_GPA));
 	scrub_expect_vp_state(_metadata, self->vp[0].fd);
 }
 
 TEST_F_TIMEOUT(mshv_scrub, partition_scrub_idle_vp, 20)
 {
 	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
-				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+				      MSHV_TEST_START_CODE(mshv_guest_io_start),
+				      MSHV_TEST_CONTROL_GPA));
 	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
 	scrub_expect_vp_state(_metadata, self->vp[0].fd);
 }
@@ -4991,16 +4971,16 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_sparse_vps, 20)
 	struct mshv_run_vp exit;
 	size_t i;
 
-	scrub_load_program(_metadata, &self->vm, false);
+	scrub_load_code(_metadata, &self->vm);
 	for (i = 0; i < ARRAY_SIZE(self->vp); i++)
 		ASSERT_EQ(0, mshv_test_vp_init(&self->vp[i], &self->vm, 1 + 2 * i,
-				MSHV_TEST_CODE_GPA,
+				MSHV_TEST_START_CODE(mshv_guest_io_start),
 				MSHV_TEST_CONTROL_GPA + i * MSHV_HV_PAGE_SIZE));
 	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
 	for (i = 0; i < ARRAY_SIZE(self->vp); i++) {
 		scrub_expect_vp_state(_metadata, self->vp[i].fd);
 		ASSERT_EQ(0, mshv_test_vp_setup(self->vp[i].fd,
-			MSHV_TEST_CODE_GPA, self->vp[i].control_gpa));
+			MSHV_TEST_START_CODE(mshv_guest_io_start), self->vp[i].control_gpa));
 		ASSERT_EQ(0, mshv_test_vp_run(self->vp[i].fd, &exit));
 		mshv_test_expect_io(_metadata, &self->vp[i], &exit);
 	}
@@ -5011,7 +4991,8 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_repeated, 20)
 	unsigned int i;
 
 	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
-				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+				      MSHV_TEST_START_CODE(mshv_guest_io_start),
+				      MSHV_TEST_CONTROL_GPA));
 	for (i = 0; i < 8; i++) {
 		ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
 		scrub_expect_vp_state(_metadata, self->vp[0].fd);
@@ -5023,28 +5004,31 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_after_intercept, 20)
 	struct mshv_run_vp exit;
 	unsigned int i;
 
-	scrub_load_program(_metadata, &self->vm, false);
+	scrub_load_code(_metadata, &self->vm);
 	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
-				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+				      MSHV_TEST_START_CODE(mshv_guest_io_start),
+				      MSHV_TEST_CONTROL_GPA));
 	for (i = 0; i < 8; i++) {
 		/* Restore the execution context, not only CS:RIP, after scrub. */
 		ASSERT_EQ(0, mshv_test_vp_setup(self->vp[0].fd,
-				self->vm.code_gpa, self->vp[0].control_gpa));
+				MSHV_TEST_START_CODE(mshv_guest_io_start),
+				self->vp[0].control_gpa));
 		ASSERT_EQ(0, mshv_test_vp_run(self->vp[0].fd, &exit));
 		mshv_test_expect_io(_metadata, &self->vp[0], &exit);
 		ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
 	}
 	ASSERT_EQ(0, mshv_test_vp_setup(self->vp[0].fd,
-			self->vm.code_gpa, self->vp[0].control_gpa));
+			MSHV_TEST_START_CODE(mshv_guest_io_start), self->vp[0].control_gpa));
 	ASSERT_EQ(0, mshv_test_vp_run(self->vp[0].fd, &exit));
 	mshv_test_expect_io(_metadata, &self->vp[0], &exit);
 }
 
 TEST_F_TIMEOUT(mshv_scrub, partition_scrub_busy_vp, 20)
 {
-	scrub_load_program(_metadata, &self->vm, true);
+	scrub_load_code(_metadata, &self->vm);
 	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
-				      MSHV_TEST_CODE_GPA, MSHV_TEST_CONTROL_GPA));
+				      MSHV_TEST_START_CODE(mshv_guest_loop_start),
+				      MSHV_TEST_CONTROL_GPA));
 	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp[0]));
 	mshv_test_expect_loop_started(_metadata, &self->runner);
 	scrub_expect_busy(_metadata, &self->vm, &self->runner);
@@ -5056,10 +5040,10 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_busy_unwind, 20)
 	struct mshv_run_vp exit;
 	size_t i;
 
-	scrub_load_program(_metadata, &self->vm, true);
+	scrub_load_code(_metadata, &self->vm);
 	for (i = 0; i < ARRAY_SIZE(self->vp); i++)
 		ASSERT_EQ(0, mshv_test_vp_init(&self->vp[i], &self->vm, 1 + 2 * i,
-				MSHV_TEST_CODE_GPA,
+				MSHV_TEST_START_CODE(mshv_guest_loop_start),
 				MSHV_TEST_CONTROL_GPA + i * MSHV_HV_PAGE_SIZE));
 	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp[1]));
 	mshv_test_expect_loop_started(_metadata, &self->runner);
@@ -5068,15 +5052,14 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_busy_unwind, 20)
 	scrub_stop_and_resume(_metadata, &self->vm, &self->runner);
 	__atomic_store_n(&self->vp[0].control->stop, 1, __ATOMIC_RELEASE);
 	ASSERT_EQ(0, mshv_test_vp_setup(self->vp[0].fd,
-			self->vm.code_gpa, self->vp[0].control_gpa));
+			MSHV_TEST_START_CODE(mshv_guest_loop_start), self->vp[0].control_gpa));
 	ASSERT_EQ(0, mshv_test_vp_run(self->vp[0].fd, &exit));
 	mshv_test_expect_io(_metadata, &self->vp[0], &exit);
 }
 
 TEST_F(mshv, guest_memory_file_backed_cow)
 {
-	const size_t code_size = mshv_guest_cow_end - mshv_guest_cow_start;
-	const size_t write_rip = mshv_guest_cow_write - mshv_guest_cow_start;
+	const size_t code_size = mshv_guest_code_end - mshv_guest_code_start;
 	const __u8 zeros[2 * MSHV_HV_PAGE_SIZE] = {};
 	struct mshv_user_mem_region mem = {
 		.size = sizeof(zeros),
@@ -5084,7 +5067,7 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 	};
 	struct mshv_user_mem_region code_mem = {
 		.size = MSHV_HV_PAGE_SIZE,
-		.guest_pfn = 1,
+		.guest_pfn = MSHV_TEST_CODE_GPA / MSHV_HV_PAGE_SIZE,
 		.flags = 1U << MSHV_SET_MEM_BIT_EXECUTABLE,
 	};
 	struct mshv_install_intercept intercept = {
@@ -5124,7 +5107,7 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	ASSERT_NE(MAP_FAILED, guest_code);
 	ASSERT_LE(code_size, code_mem.size);
-	memcpy(guest_code, mshv_guest_cow_start, code_size);
+	memcpy(guest_code, mshv_guest_code_start, code_size);
 	code_mem.userspace_addr = (uintptr_t)guest_code;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &code_mem));
 	mem.userspace_addr = (uintptr_t)guest_mem;
@@ -5137,7 +5120,7 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 
 	cow_expect_guest_value(_metadata, vp_fd, 0);
 	/* A denied write returns a GPA intercept, not an ioctl errno. */
-	cow_run_guest(_metadata, vp_fd, write_rip, MSHV_TEST_GPA_INTERCEPT, &run);
+	cow_run_guest(_metadata, vp_fd, mshv_guest_cow_write, MSHV_TEST_GPA_INTERCEPT, &run);
 	memcpy(&denied, run.msg_buf, sizeof(denied));
 	ASSERT_GE(denied.payload_size, sizeof(denied.payload));
 	ASSERT_EQ(MSHV_TEST_ACCESS_WRITE, denied.payload.access_type);
@@ -5149,7 +5132,7 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 	mem.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE;
 	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
 	cow_expect_guest_value(_metadata, vp_fd, 0);
-	cow_run_guest(_metadata, vp_fd, write_rip, MSHV_TEST_IO_INTERCEPT, &run);
+	cow_run_guest(_metadata, vp_fd, mshv_guest_cow_write, MSHV_TEST_IO_INTERCEPT, &run);
 	cow_expect_guest_value(_metadata, vp_fd, MSHV_TEST_COW_VALUE);
 	memcpy(&value, guest_mem, sizeof(value));
 	ASSERT_EQ(MSHV_TEST_COW_VALUE, value);
@@ -6755,6 +6738,374 @@ TEST_F(mshv, gpap_access_bitmap_noop)
 	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
 	EXPECT_EQ(0, close(partition_fd));
 }
+
+#if defined(__x86_64__)
+#define MSHV_TEST_TRACKING_PAGES		3
+#define MSHV_TEST_TRACKING_TIMEOUT_MS	2000
+
+struct mshv_tracking_bitmap {
+	__u8 before;
+	__u8 bits;
+	__u8 after;
+};
+
+/* Run the guest code that performs memory accesses for tracking tests. */
+static void tracking_run_guest(struct __test_metadata *_metadata,
+				      struct mshv_test_runner *runner,
+				      const unsigned char *entry)
+{
+	const size_t rip = MSHV_TEST_CODE_OFFSET(entry);
+	__u32 message_type;
+
+	ASSERT_EQ(0, mshv_test_vp_set_entry(runner->vp->fd, MSHV_TEST_START_CODE(entry)));
+	ASSERT_EQ(0, mshv_test_vp_run_start(runner, runner->vp));
+	ASSERT_EQ(0, mshv_test_vp_run_wait_done(runner, MSHV_TEST_TRACKING_TIMEOUT_MS))
+		TH_LOG("waiting for tracking guest at RIP %#zx: %s", rip, strerror(errno));
+	ASSERT_EQ(0, mshv_test_loop_stop_and_join(runner, MSHV_TEST_TRACKING_TIMEOUT_MS));
+	ASSERT_EQ(0, runner->result)
+		TH_LOG("tracking RUN failed: %s", strerror(runner->error));
+	memcpy(&message_type, runner->exit.msg_buf, sizeof(message_type));
+	ASSERT_EQ(MSHV_TEST_IO_INTERCEPT, message_type) {
+		TH_LOG("unexpected tracking guest exit at entry RIP %#zx", rip);
+		mshv_test_log_exit(_metadata, &runner->exit);
+	}
+}
+
+static void tracking_expect_guest_read(struct __test_metadata *_metadata,
+					      struct mshv_test_runner *runner,
+					      __u32 expected)
+{
+	struct hv_register_assoc reg = { .name = MSHV_TEST_REG_RAX };
+	struct mshv_vp_registers args = { .count = 1, .regs = &reg };
+
+	tracking_run_guest(_metadata, runner, mshv_guest_cow_start);
+	ASSERT_EQ(0, ioctl(runner->vp->fd, MSHV_GET_VP_REGISTERS, &args));
+	ASSERT_EQ(expected, (__u32)reg.value.reg64);
+}
+
+static void tracking_expect_memory(struct __test_metadata *_metadata,
+					  const struct mshv_test_memory *memory,
+					  __u32 first_word)
+{
+	__u8 expected[MSHV_TEST_TRACKING_PAGES * MSHV_HV_PAGE_SIZE];
+
+	memset(expected, MSHV_TEST_POISON_BYTE, sizeof(expected));
+	memcpy(expected, &first_word, sizeof(first_word));
+	EXPECT_EQ(0, memcmp(expected, memory->addr, sizeof(expected)))
+		TH_LOG("tracked RAM differs from first word %#x and remaining poison bytes",
+		       first_word);
+}
+
+static void tracking_expect_bitmap(struct __test_metadata *_metadata,
+					   const struct mshv_gpap_access_bitmap *original,
+					   const struct mshv_gpap_access_bitmap *result,
+					   const struct mshv_tracking_bitmap *bitmap,
+					   __u8 expected)
+{
+	EXPECT_EQ(0, memcmp(original, result, sizeof(*original)));
+	EXPECT_EQ(MSHV_TEST_POISON_BYTE, bitmap->before);
+	EXPECT_EQ(MSHV_TEST_POISON_BYTE, bitmap->after);
+	EXPECT_EQ(expected, bitmap->bits)
+		TH_LOG("access type %u op %u: target, neighbors or unused bits differ",
+		       original->access_type, original->access_op);
+}
+
+FIXTURE(mshv_page_tracking) {
+	int fd;
+	struct mshv_test_vm vm;
+	struct mshv_test_vp vp;
+	struct mshv_test_runner runner;
+	struct mshv_test_memory memory;
+	struct mshv_tracking_bitmap bitmap;
+};
+
+FIXTURE_SETUP(mshv_page_tracking)
+{
+	struct mshv_gpap_access_bitmap args = {
+		.access_type = MSHV_GPAP_ACCESS_TYPE_ACCESSED,
+		.access_op = MSHV_GPAP_ACCESS_OP_CLEAR,
+		.page_count = MSHV_TEST_TRACKING_PAGES,
+		.gpap_base = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE,
+		.bitmap_ptr = (uintptr_t)&self->bitmap.bits,
+	};
+	struct mshv_gpap_access_bitmap original = args;
+	__u16 status;
+	__u8 type;
+	int ret, error;
+
+	self->fd = -1;
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	self->vp.fd = -1;
+	self->vp.control = MAP_FAILED;
+	self->memory.addr = MAP_FAILED;
+	self->runner.vp = &self->vp;
+	memset(&self->bitmap, MSHV_TEST_POISON_BYTE, sizeof(self->bitmap));
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
+		return;
+	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
+	ret = enable_gpap_tracking(self->vm.partition_fd, &status);
+	error = errno;
+	if (ret < 0 && gpap_tracking_status_unsupported(status))
+		SKIP(return, "GPA page access tracking unsupported: status=%#x errno=%d",
+		     status, error);
+	ASSERT_EQ(0, ret)
+		TH_LOG("enabling GPA page access tracking: status=%#x errno=%d (%s)",
+		       status, error, strerror(error));
+	ASSERT_EQ(0, status);
+	ASSERT_EQ(0, mshv_test_vm_load_code(&self->vm));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
+	self->memory.region = (struct mshv_user_mem_region) {
+		.size = MSHV_TEST_TRACKING_PAGES * MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	ASSERT_EQ(0, mshv_test_memory_map(self->vm.partition_fd, &self->memory, true));
+	/* DS must be zero; keep runner control below code and the tracked data. */
+	ASSERT_EQ(0, mshv_test_vp_init(&self->vp, &self->vm, 0,
+				      MSHV_TEST_START_CODE(mshv_guest_cow_start), 0));
+
+	/* Warm read/write mappings before establishing the migration baseline. */
+	tracking_run_guest(_metadata, &self->runner, mshv_guest_cow_start);
+	tracking_run_guest(_metadata, &self->runner, mshv_guest_cow_write);
+	memset(self->memory.addr, MSHV_TEST_POISON_BYTE, self->memory.region.size);
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args))
+		TH_LOG("clearing tracking baseline: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&original, &args, sizeof(args)));
+	EXPECT_EQ(MSHV_TEST_POISON_BYTE, self->bitmap.before);
+	EXPECT_EQ(MSHV_TEST_POISON_BYTE, self->bitmap.after);
+
+	args.access_op = MSHV_GPAP_ACCESS_OP_NOOP;
+	for (type = MSHV_GPAP_ACCESS_TYPE_ACCESSED; type <= MSHV_GPAP_ACCESS_TYPE_DIRTY;
+	     type++) {
+		args.access_type = type;
+		original = args;
+		self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+		ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args))
+			TH_LOG("querying baseline access type %u: %s", type, strerror(errno));
+		tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap, 0);
+	}
+}
+
+FIXTURE_TEARDOWN(mshv_page_tracking)
+{
+	_metadata->trigger = 0;
+	if (mshv_test_loop_stop_and_join(&self->runner, MSHV_TEST_TRACKING_TIMEOUT_MS)) {
+		TH_LOG("cannot join tracking RUN worker: %s", strerror(errno));
+		_exit(KSFT_FAIL);
+	}
+	EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp));
+	if (self->memory.registered) {
+		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->memory.region));
+	}
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
+	if (self->memory.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+/*
+ * Live Migration: reading a page while RAM is copied must not add it to the
+ * dirty resend set. With tracking enabled and a warmed, clear baseline, a
+ * guest read sets only accessed. Repeated NOOP queries preserve that state;
+ * both neighboring pages remain untracked and all memory stays unchanged.
+ */
+TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_read, 20)
+{
+	const __u8 expected[] = {
+		[MSHV_GPAP_ACCESS_TYPE_ACCESSED] = 1,
+		[MSHV_GPAP_ACCESS_TYPE_DIRTY] = 0,
+	};
+	struct mshv_gpap_access_bitmap args = {
+		.access_op = MSHV_GPAP_ACCESS_OP_NOOP,
+		.page_count = MSHV_TEST_TRACKING_PAGES,
+		.gpap_base = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE,
+		.bitmap_ptr = (uintptr_t)&self->bitmap.bits,
+	};
+	unsigned int pass;
+	__u8 type;
+
+	tracking_expect_guest_read(_metadata, &self->runner, MSHV_TEST_POISON_U32);
+	tracking_expect_memory(_metadata, &self->memory, MSHV_TEST_POISON_U32);
+	for (pass = 0; pass < 2; pass++) {
+		for (type = MSHV_GPAP_ACCESS_TYPE_ACCESSED; type <= MSHV_GPAP_ACCESS_TYPE_DIRTY;
+		     type++) {
+			struct mshv_gpap_access_bitmap original;
+
+			args.access_type = type;
+			original = args;
+			self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+			ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP,
+					   &args))
+				TH_LOG("querying access type %u: %s", type, strerror(errno));
+			tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap,
+					       expected[type]);
+		}
+	}
+	tracking_expect_memory(_metadata, &self->memory, MSHV_TEST_POISON_U32);
+}
+
+/*
+ * Live Migration: a store during RAM copying must mark its page for recopy.
+ * With tracking enabled and a warmed, clear baseline, the guest changes only
+ * the target word and sets accessed and dirty only on that page. Repeated
+ * NOOP queries preserve both bits; neighboring pages remain clean and intact.
+ */
+TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_write, 20)
+{
+	const __u32 value = MSHV_TEST_COW_VALUE;
+	struct mshv_gpap_access_bitmap args = {
+		.access_op = MSHV_GPAP_ACCESS_OP_NOOP,
+		.page_count = MSHV_TEST_TRACKING_PAGES,
+		.gpap_base = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE,
+		.bitmap_ptr = (uintptr_t)&self->bitmap.bits,
+	};
+	unsigned int pass;
+	__u8 type;
+
+	tracking_run_guest(_metadata, &self->runner, mshv_guest_cow_write);
+	tracking_expect_memory(_metadata, &self->memory, value);
+	for (pass = 0; pass < 2; pass++) {
+		for (type = MSHV_GPAP_ACCESS_TYPE_ACCESSED; type <= MSHV_GPAP_ACCESS_TYPE_DIRTY;
+		     type++) {
+			struct mshv_gpap_access_bitmap original;
+
+			args.access_type = type;
+			original = args;
+			self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+			ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP,
+					   &args))
+				TH_LOG("querying access type %u: %s", type, strerror(errno));
+			tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap, 1);
+		}
+	}
+	tracking_expect_memory(_metadata, &self->memory, value);
+}
+
+/*
+ * Live Migration: clearing access state between observation rounds must rearm
+ * detection without making a read-only page dirty. Starting from a warmed,
+ * clear baseline, CLEAR returns the guest-established accessed bit and leaves
+ * both bits clear. A second read on the same VP and mappings sets only accessed
+ * again; neighboring pages and all memory remain unchanged throughout.
+ */
+TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_read_after_clear, 20)
+{
+	const __u8 expected[] = {
+		[MSHV_GPAP_ACCESS_TYPE_ACCESSED] = 1,
+		[MSHV_GPAP_ACCESS_TYPE_DIRTY] = 0,
+	};
+	struct mshv_gpap_access_bitmap args = {
+		.access_type = MSHV_GPAP_ACCESS_TYPE_ACCESSED,
+		.access_op = MSHV_GPAP_ACCESS_OP_CLEAR,
+		.page_count = MSHV_TEST_TRACKING_PAGES,
+		.gpap_base = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE,
+		.bitmap_ptr = (uintptr_t)&self->bitmap.bits,
+	};
+	struct mshv_gpap_access_bitmap original = args;
+	unsigned int pass;
+	__u8 type;
+
+	tracking_expect_guest_read(_metadata, &self->runner, MSHV_TEST_POISON_U32);
+	tracking_expect_memory(_metadata, &self->memory, MSHV_TEST_POISON_U32);
+	self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args))
+		TH_LOG("clearing accessed after guest read: %s", strerror(errno));
+	tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap, 1);
+
+	args.access_op = MSHV_GPAP_ACCESS_OP_NOOP;
+	for (type = MSHV_GPAP_ACCESS_TYPE_ACCESSED; type <= MSHV_GPAP_ACCESS_TYPE_DIRTY;
+	     type++) {
+		args.access_type = type;
+		original = args;
+		self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+		ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args))
+			TH_LOG("querying cleared access type %u: %s", type, strerror(errno));
+		tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap, 0);
+	}
+
+	tracking_expect_guest_read(_metadata, &self->runner, MSHV_TEST_POISON_U32);
+	tracking_expect_memory(_metadata, &self->memory, MSHV_TEST_POISON_U32);
+	for (pass = 0; pass < 2; pass++) {
+		for (type = MSHV_GPAP_ACCESS_TYPE_ACCESSED; type <= MSHV_GPAP_ACCESS_TYPE_DIRTY;
+		     type++) {
+			args.access_type = type;
+			original = args;
+			self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+			ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP,
+					   &args))
+				TH_LOG("querying access type %u: %s", type, strerror(errno));
+			tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap,
+					       expected[type]);
+		}
+	}
+	tracking_expect_memory(_metadata, &self->memory, MSHV_TEST_POISON_U32);
+}
+
+/*
+ * Live Migration: each precopy round must detect new stores, even when they
+ * write the existing value. With tracking enabled and a warmed, clear baseline,
+ * the first store dirties the target. CLEAR returns dirty and preserves accessed;
+ * the identical store on the same VP and mappings sets dirty again. Repeated
+ * NOOP queries preserve both bits and neighboring pages stay clean and intact.
+ */
+TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_write_after_clear, 20)
+{
+	const __u8 after_clear[] = {
+		[MSHV_GPAP_ACCESS_TYPE_ACCESSED] = 1,
+		[MSHV_GPAP_ACCESS_TYPE_DIRTY] = 0,
+	};
+	const __u32 value = MSHV_TEST_COW_VALUE;
+	struct mshv_gpap_access_bitmap args = {
+		.access_type = MSHV_GPAP_ACCESS_TYPE_DIRTY,
+		.access_op = MSHV_GPAP_ACCESS_OP_CLEAR,
+		.page_count = MSHV_TEST_TRACKING_PAGES,
+		.gpap_base = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE,
+		.bitmap_ptr = (uintptr_t)&self->bitmap.bits,
+	};
+	struct mshv_gpap_access_bitmap original = args;
+	unsigned int pass;
+	__u8 type;
+
+	tracking_run_guest(_metadata, &self->runner, mshv_guest_cow_write);
+	tracking_expect_memory(_metadata, &self->memory, value);
+	self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args))
+		TH_LOG("clearing dirty after guest write: %s", strerror(errno));
+	tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap, 1);
+
+	args.access_op = MSHV_GPAP_ACCESS_OP_NOOP;
+	for (type = MSHV_GPAP_ACCESS_TYPE_ACCESSED; type <= MSHV_GPAP_ACCESS_TYPE_DIRTY;
+	     type++) {
+		args.access_type = type;
+		original = args;
+		self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+		ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP, &args))
+			TH_LOG("querying cleared access type %u: %s", type, strerror(errno));
+		tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap,
+				       after_clear[type]);
+	}
+
+	tracking_run_guest(_metadata, &self->runner, mshv_guest_cow_write);
+	tracking_expect_memory(_metadata, &self->memory, value);
+	for (pass = 0; pass < 2; pass++) {
+		for (type = MSHV_GPAP_ACCESS_TYPE_ACCESSED; type <= MSHV_GPAP_ACCESS_TYPE_DIRTY;
+		     type++) {
+			args.access_type = type;
+			original = args;
+			self->bitmap.bits = MSHV_TEST_POISON_BYTE;
+			ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_GET_GPAP_ACCESS_BITMAP,
+					   &args))
+				TH_LOG("querying access type %u: %s", type, strerror(errno));
+			tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap, 1);
+		}
+	}
+	tracking_expect_memory(_metadata, &self->memory, value);
+}
+#endif /* __x86_64__ */
 
 #if defined(MSHV_GET_GPAP_RANGE_ACCESS)
 #define MSHV_TEST_RANGE_SENTINEL	MSHV_TEST_POISON_BYTE

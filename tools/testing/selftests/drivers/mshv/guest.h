@@ -38,11 +38,6 @@
 #include <stddef.h>
 #include <linux/types.h>
 
-struct mshv_test_program {
-	const unsigned char *start;
-	size_t size;
-};
-
 struct mshv_test_loop_control {
 	__u32 stop;
 	__u32 started;
@@ -133,6 +128,13 @@ _Static_assert(offsetof(struct mshv_test_msr_control, completed) ==
 	       MSHV_TEST_MSR_COMPLETED, "guest MSR completion offset");
 
 #if defined(__x86_64__)
+extern const unsigned char mshv_guest_code_start[], mshv_guest_code_end[];
+
+/* All guest entry points and CS-relative RIPs use the same code image. */
+#define MSHV_TEST_CODE_OFFSET(entry) ((__u64)((entry) - mshv_guest_code_start))
+#define MSHV_TEST_START_CODE(entry) \
+	(MSHV_TEST_CODE_GPA + MSHV_TEST_CODE_OFFSET(entry))
+
 extern const unsigned char mshv_guest_io_start[], mshv_guest_io_end[];
 extern const unsigned char mshv_guest_loop_start[], mshv_guest_loop_end[];
 extern const unsigned char mshv_guest_cow_start[], mshv_guest_cow_write[];

@@ -93,13 +93,11 @@ static inline unsigned int mshv_test_hv_repcomp(__u64 status)
 struct mshv_test_vm {
 	int partition_fd;
 	void *code;
-	__u64 code_gpa;
 };
 
 int mshv_test_vm_init(struct mshv_test_vm *vm, int mshv_fd);
-int mshv_test_vm_load_program(struct mshv_test_vm *vm,
-			      const struct mshv_test_program *program,
-			      __u64 code_gpa);
+/* Map the complete shared code image at MSHV_TEST_CODE_GPA. */
+int mshv_test_vm_load_code(struct mshv_test_vm *vm);
 int mshv_test_vm_install_io_intercept(struct mshv_test_vm *vm);
 int mshv_test_vm_install_exception_intercept(struct mshv_test_vm *vm,
 					     __u16 vector);

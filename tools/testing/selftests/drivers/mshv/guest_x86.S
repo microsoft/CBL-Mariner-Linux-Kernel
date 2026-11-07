@@ -6,7 +6,8 @@
 	3. Finish the code with an infinite loop as a defensice guard.
 	4. Use the outb %al, $MSHV_TEST_IO_PORT instructions to force an exit of the VP as
 		this is registered as an intercept.
-	5. Reference the symbol in the tests.
+	5. Reference the symbol using MSHV_TEST_START_CODE() in the tests.
+	All programs share one code image, which must fit in a single 4 KiB page.
 */
 #include "guest.h"
 
@@ -19,6 +20,8 @@
 	.org . + ((\end - \start) > 4096)
 	.endm
 
+	.global mshv_guest_code_start, mshv_guest_code_end
+mshv_guest_code_start:
 	.global mshv_guest_io_start, mshv_guest_io_end
 mshv_guest_io_start:
 	incl %ds:MSHV_TEST_LOOP_EXITS
@@ -181,6 +184,8 @@ mshv_guest_msr_wrmsr:
 	jmp 2b
 mshv_guest_msr_end:
 	check_guest_size mshv_guest_msr_start, mshv_guest_msr_end
+mshv_guest_code_end:
+	check_guest_size mshv_guest_code_start, mshv_guest_code_end
 #endif
 
 	.section .note.GNU-stack,"",%progbits
