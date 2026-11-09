@@ -94,25 +94,6 @@ struct mshv_test_irq_table {
 	struct mshv_user_irq_entry entries[2];
 };
 
-FIXTURE(mshv)
-{
-	int fd;
-};
-
-FIXTURE_SETUP(mshv)
-{
-	self->fd = -1;
-
-	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
-		return;
-}
-
-FIXTURE_TEARDOWN(mshv)
-{
-	if (self->fd >= 0)
-		close(self->fd);
-}
-
 TEST(cow_file_creation)
 {
 	const __u8 zeros[2 * MSHV_HV_PAGE_SIZE] = {};
@@ -133,40 +114,65 @@ TEST(cow_file_creation)
 	EXPECT_EQ(0, close(fd));
 }
 
+FIXTURE(mshv_guest_memfd)
+{
+	int fd;
+	int partition_fd;
+};
+
+FIXTURE_SETUP(mshv_guest_memfd)
+{
+	self->fd = -1;
+	self->partition_fd = -1;
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+
+#if defined(MSHV_CREATE_GUEST_MEMFD) && defined(MSHV_SET_GUEST_MEMFD_REGION)
+	self->partition_fd = create_partition(self->fd, 0);
+	ASSERT_GE(self->partition_fd, 0);
+#endif
+}
+
+FIXTURE_TEARDOWN(mshv_guest_memfd)
+{
+	if (self->partition_fd >= 0)
+		EXPECT_EQ(0, close(self->partition_fd));
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
 #if defined(MSHV_CREATE_GUEST_MEMFD) && defined(MSHV_SET_GUEST_MEMFD_REGION)
 
-TEST_F(mshv, guest_memfd_creation_validation)
+TEST_F(mshv_guest_memfd, guest_memfd_creation_validation)
 {
 	struct mshv_create_guest_memfd args = {
 		.size = MSHV_HV_PAGE_SIZE,
 	};
-	int partition_fd, fd;
+	int fd;
 	const __u64 sizes[] = { 0, 1, MSHV_HV_PAGE_SIZE + 1, 1ULL << 63 };
 	size_t i;
 
-	partition_fd = create_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_GUEST_MEMFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_CREATE_GUEST_MEMFD,
 			   NULL, EFAULT);
 	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
 		errno = 0;
-		fd = create_guest_memfd(partition_fd, sizes[i], 0);
+		fd = create_guest_memfd(self->partition_fd, sizes[i], 0);
 		EXPECT_EQ(-1, fd);
 		EXPECT_EQ(EINVAL, errno);
 		if (fd >= 0)
 			close(fd);
 	}
 	args.flags = 1ULL << 63;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_GUEST_MEMFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_CREATE_GUEST_MEMFD,
 			   &args, EINVAL);
 	args.flags = 0;
 	args.reserved[3] = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_GUEST_MEMFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_CREATE_GUEST_MEMFD,
 			   &args, EINVAL);
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, guest_memfd_mmap_and_punch)
+TEST_F(mshv_guest_memfd, guest_memfd_mmap_and_punch)
 {
 	struct mshv_guest_memfd_region region = {
 		.size = MSHV_HV_PAGE_SIZE,
@@ -176,20 +182,19 @@ TEST_F(mshv, guest_memfd_mmap_and_punch)
 	};
 	const size_t size = 3 * MSHV_HV_PAGE_SIZE;
 	unsigned char *mem;
-	int partition_fd, fd, restricted;
+	int fd, restricted;
 	size_t i;
 	char byte;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0);
-	restricted = create_guest_memfd(partition_fd, size, 0);
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_INITIALIZE_PARTITION, NULL));
+	restricted = create_guest_memfd(self->partition_fd, size, 0);
 	ASSERT_GE(restricted, 0);
 	errno = 0;
 	EXPECT_EQ(MAP_FAILED, mmap(NULL, size, PROT_READ | PROT_WRITE,
 				   MAP_SHARED, restricted, 0));
 	EXPECT_EQ(ENODEV, errno);
 	EXPECT_EQ(0, close(restricted));
-	fd = create_guest_memfd(partition_fd, size, MSHV_GUEST_MEMFD_MMAP);
+	fd = create_guest_memfd(self->partition_fd, size, MSHV_GUEST_MEMFD_MMAP);
 	ASSERT_GE(fd, 0);
 	EXPECT_NE(0, fcntl(fd, F_GETFD) & FD_CLOEXEC);
 	EXPECT_EQ(-1, read(fd, &byte, 1));
@@ -203,20 +208,19 @@ TEST_F(mshv, guest_memfd_mmap_and_punch)
 		ASSERT_EQ(0, mem[i]);
 	memset(mem, MSHV_TEST_POISON_BYTE_ALT, size);
 	region.guest_memfd = fd;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	ASSERT_EQ(0, fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
 			       MSHV_HV_PAGE_SIZE, MSHV_HV_PAGE_SIZE));
 	for (i = 0; i < size; i++)
 		ASSERT_EQ(i / MSHV_HV_PAGE_SIZE == 1 ? 0 : MSHV_TEST_POISON_BYTE_ALT,
 			  mem[i]);
 	region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	EXPECT_EQ(0, munmap(mem, size));
 	EXPECT_EQ(0, close(fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, guest_memfd_binding_validation)
+TEST_F(mshv_guest_memfd, guest_memfd_binding_validation)
 {
 	struct mshv_guest_memfd_region region = {
 		.size = MSHV_HV_PAGE_SIZE,
@@ -229,133 +233,150 @@ TEST_F(mshv, guest_memfd_binding_validation)
 		.guest_pfn = 0x100,
 		.flags = 1U << MSHV_SET_MEM_BIT_UNMAP,
 	};
-	int partition_fd, other_partition, fd, other_fd, ordinary;
+	int other_partition, fd, other_fd, ordinary;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0);
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_INITIALIZE_PARTITION, NULL));
 	other_partition = create_partition(self->fd, 0);
 	ASSERT_GE(other_partition, 0);
-	fd = create_guest_memfd(partition_fd, 4 * MSHV_HV_PAGE_SIZE, 0);
+	fd = create_guest_memfd(self->partition_fd, 4 * MSHV_HV_PAGE_SIZE, 0);
 	ASSERT_GE(fd, 0);
 	other_fd = create_guest_memfd(other_partition, MSHV_HV_PAGE_SIZE, 0);
 	ASSERT_GE(other_fd, 0);
 	ordinary = memfd_create("not-guest-memory", MFD_CLOEXEC);
 	ASSERT_GE(ordinary, 0);
 
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   NULL, EFAULT);
 	region.guest_memfd = -1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EBADF);
 	region.guest_memfd = ordinary;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.guest_memfd = other_fd;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.guest_memfd = fd;
 	region.reserved[1] = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.reserved[1] = 0;
 	region.flags = 1U << 31;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE;
 	region.guest_memfd_offset = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.guest_memfd_offset = 4 * MSHV_HV_PAGE_SIZE;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.guest_memfd_offset = MSHV_HV_PAGE_SIZE;
 	region.guest_pfn = UINT64_MAX >> 12;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.guest_pfn = 0x100;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EEXIST);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMORY,
 			   &legacy, EINVAL);
 	region.guest_pfn = 0x200;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EEXIST);
 	region.guest_memfd_offset = 2 * MSHV_HV_PAGE_SIZE;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
 	region.guest_memfd_offset = 0;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EINVAL);
 	region.guest_memfd_offset = 2 * MSHV_HV_PAGE_SIZE;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	region.guest_pfn = 0x100;
 	region.guest_memfd_offset = MSHV_HV_PAGE_SIZE;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	EXPECT_EQ(0, close(ordinary));
 	EXPECT_EQ(0, close(other_fd));
 	EXPECT_EQ(0, close(other_partition));
 	EXPECT_EQ(0, close(fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, guest_memfd_close_and_rebind)
+TEST_F(mshv_guest_memfd, guest_memfd_close_and_rebind)
 {
 	struct mshv_guest_memfd_region region = {
 		.size = MSHV_HV_PAGE_SIZE,
 		.guest_pfn = 0x100,
 	};
-	int partition_fd, fd, replacement, duplicate;
+	int fd, replacement, duplicate;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0);
-	fd = create_guest_memfd(partition_fd, MSHV_HV_PAGE_SIZE, 0);
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_INITIALIZE_PARTITION, NULL));
+	fd = create_guest_memfd(self->partition_fd, MSHV_HV_PAGE_SIZE, 0);
 	ASSERT_GE(fd, 0);
-	replacement = create_guest_memfd(partition_fd, MSHV_HV_PAGE_SIZE, 0);
+	replacement = create_guest_memfd(self->partition_fd, MSHV_HV_PAGE_SIZE, 0);
 	ASSERT_GE(replacement, 0);
 	duplicate = dup(fd);
 	ASSERT_GE(duplicate, 0);
 	region.guest_memfd = fd;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	EXPECT_EQ(0, close(fd));
 	region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	region.flags = 0;
 	region.guest_memfd = duplicate;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	EXPECT_EQ(0, close(duplicate));
 	region.guest_memfd = replacement;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION,
 			   &region, EEXIST);
 	region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	region.flags = 0;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_GUEST_MEMFD_REGION, &region));
 	/* The memory fd must keep the partition alive without a reference cycle. */
-	EXPECT_EQ(0, close(partition_fd));
+	EXPECT_EQ(0, close(self->partition_fd));
+	self->partition_fd = -1;
 	EXPECT_EQ(0, close(replacement));
 }
 #else
-TEST_F(mshv, guest_memfd_creation_validation)
+TEST_F(mshv_guest_memfd, guest_memfd_creation_validation)
 {
 	SKIP(return, "Kernel headers do not provide the guest-memory-fd API");
 }
 
-TEST_F(mshv, guest_memfd_mmap_and_punch)
+TEST_F(mshv_guest_memfd, guest_memfd_mmap_and_punch)
 {
 	SKIP(return, "Kernel headers do not provide the guest-memory-fd API");
 }
 
-TEST_F(mshv, guest_memfd_binding_validation)
+TEST_F(mshv_guest_memfd, guest_memfd_binding_validation)
 {
 	SKIP(return, "Kernel headers do not provide the guest-memory-fd API");
 }
 
-TEST_F(mshv, guest_memfd_close_and_rebind)
+TEST_F(mshv_guest_memfd, guest_memfd_close_and_rebind)
 {
 	SKIP(return, "Kernel headers do not provide the guest-memory-fd API");
 }
 #endif
+
+FIXTURE(mshv)
+{
+	int fd;
+};
+
+FIXTURE_SETUP(mshv)
+{
+	self->fd = -1;
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+}
+
+FIXTURE_TEARDOWN(mshv)
+{
+	if (self->fd >= 0)
+		close(self->fd);
+}
 
 TEST_F(mshv, device_ioctls)
 {
@@ -426,7 +447,26 @@ TEST_F(mshv, ioctl_encoding)
 				   ENOTTY);
 }
 
-TEST_F(mshv, create_partition_validation)
+FIXTURE(mshv_partition)
+{
+	int fd;
+};
+
+FIXTURE_SETUP(mshv_partition)
+{
+	self->fd = -1;
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+}
+
+FIXTURE_TEARDOWN(mshv_partition)
+{
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
+TEST_F(mshv_partition, create_partition_validation)
 {
 	struct mshv_create_partition args = {};
 	struct mshv_create_partition_v2 args_v2 = {};
@@ -452,7 +492,7 @@ TEST_F(mshv, create_partition_validation)
 	expect_create_partition_einval(_metadata, self->fd, &args_v2);
 }
 
-TEST_F(mshv, create_partition_v2_fault)
+TEST_F(mshv_partition, create_partition_v2_fault)
 {
 	struct mshv_create_partition *args;
 	void *mapping;
@@ -477,7 +517,7 @@ TEST_F(mshv, create_partition_v2_fault)
 	EXPECT_EQ(0, munmap(mapping, 2 * page_size));
 }
 
-TEST_F(mshv, create_partition_v2)
+TEST_F(mshv_partition, create_partition_v2)
 {
 	struct mshv_create_partition_v2 args = {
 		.pt_flags = 1ULL << MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES,
@@ -493,7 +533,7 @@ TEST_F(mshv, create_partition_v2)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, multiple_partitions)
+TEST_F(mshv_partition, multiple_partitions)
 {
 	int partition_fd[2];
 
@@ -512,7 +552,7 @@ TEST_F(mshv, multiple_partitions)
 	EXPECT_EQ(0, close(partition_fd[0]));
 }
 
-TEST_F(mshv, partition_survives_device_close)
+TEST_F(mshv_partition, partition_survives_device_close)
 {
 	int partition_fd;
 
@@ -528,46 +568,254 @@ TEST_F(mshv, partition_survives_device_close)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, derived_fd_duplication)
+TEST_F(mshv_partition, partition_ioctl_validation)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
-	struct mshv_get_set_vp_state state = {
-		.type = MSHV_VP_STATE_LAPIC,
-		.buf_sz = MSHV_HV_PAGE_SIZE,
-	};
-	struct mshv_create_vp create_vp = {};
-	void *state_page;
-	int partition_dup;
+	struct mshv_user_mem_region mem = {};
+	struct mshv_user_irq_table routing = {};
+	struct mshv_gpap_access_bitmap bitmap = {};
+	struct mshv_user_irqfd irqfd = {};
+	struct mshv_user_ioeventfd ioeventfd = {};
+	__u8 bitmap_buf;
 	int partition_fd;
-	int vp_dup;
-	int vp_fd;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
+	partition_fd = create_partition(self->fd, 0);
 	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	partition_dup = fcntl(partition_fd, F_DUPFD_CLOEXEC, 0);
-	ASSERT_GE(partition_dup, 0);
+		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
 
-	vp_fd = ioctl(partition_dup, MSHV_CREATE_VP, &create_vp);
-	ASSERT_GE(vp_fd, 0)
-		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
-	vp_dup = fcntl(vp_fd, F_DUPFD_CLOEXEC, 0);
-	ASSERT_GE(vp_dup, 0);
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_INVALID_IOCTL, NULL,
+			   ENOTTY);
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   NULL, EFAULT);
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_VP, NULL,
+			   EFAULT);
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_IRQFD, NULL,
+			   EFAULT);
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD, NULL,
+			   EFAULT);
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_ROOT_HVCALL, NULL,
+			   EFAULT);
+
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, EINVAL);
+
+	mem.size = MSHV_HV_PAGE_SIZE;
+	mem.userspace_addr = 1;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, EINVAL);
+
+	mem.userspace_addr = 0;
+	mem.guest_pfn = UINT64_MAX;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, EINVAL);
+
+	mem.guest_pfn = 0;
+	mem.size = 2 * MSHV_HV_PAGE_SIZE;
+	mem.userspace_addr = UINT64_MAX & ~(MSHV_HV_PAGE_SIZE - 1);
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, EINVAL);
+
+	mem.size--;
+	mem.userspace_addr = 0;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, EINVAL);
+
+	mem.size = MSHV_HV_PAGE_SIZE;
+	mem.flags = 1U << MSHV_SET_MEM_BIT_COUNT;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, EINVAL);
+
+	mem.flags = 0;
+	mem.rsvd[0] = 1;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, EINVAL);
+
+	mem.rsvd[0] = 0;
+	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &mem, ENOENT);
+
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+			   NULL, EFAULT);
+	routing.rsvd = 1;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+			   &routing, EINVAL);
+
+	expect_ioctl_errno(_metadata, partition_fd,
+			   MSHV_GET_GPAP_ACCESS_BITMAP, NULL, EFAULT);
+	expect_ioctl_errno(_metadata, partition_fd,
+			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
+
+	bitmap.page_count = 1;
+	bitmap.bitmap_ptr = (uintptr_t)&bitmap_buf;
+	bitmap.access_type = MSHV_GPAP_ACCESS_TYPE_COUNT;
+	expect_ioctl_errno(_metadata, partition_fd,
+			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
+	bitmap.access_type = MSHV_GPAP_ACCESS_TYPE_ACCESSED;
+	bitmap.access_op = MSHV_GPAP_ACCESS_OP_COUNT;
+	expect_ioctl_errno(_metadata, partition_fd,
+			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
+	bitmap.access_op = MSHV_GPAP_ACCESS_OP_NOOP;
+	bitmap.rsvd[0] = 1;
+	expect_ioctl_errno(_metadata, partition_fd,
+			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
+	bitmap.rsvd[0] = 0;
+	bitmap.gpap_base = UINT64_MAX;
+	expect_ioctl_errno(_metadata, partition_fd,
+			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
+	bitmap.gpap_base = 0;
+	bitmap.page_count = UINT64_MAX;
+	expect_ioctl_errno(_metadata, partition_fd,
+			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, E2BIG);
+
+	irqfd.flags = 1U << MSHV_IRQFD_BIT_COUNT;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_IRQFD, &irqfd,
+			   EINVAL);
+
+	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_COUNT;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+			   &ioeventfd, EINVAL);
 
 	EXPECT_EQ(0, close(partition_fd));
-	EXPECT_EQ(0, close(partition_dup));
-	EXPECT_EQ(0, close(vp_fd));
+}
+
+TEST_F(mshv_partition, eventfd_cleanup_on_partition_close)
+{
+	struct mshv_user_ioeventfd ioeventfd = {
+		.addr = 0x4000,
+		.len = 4,
+	};
+	struct mshv_user_irqfd irqfd = {
+		.gsi = 1,
+	};
+	int partition_fd;
+	int ioevent_fd;
+	int irq_event_fd;
+
+	partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+
+	irq_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(irq_event_fd, 0);
+	irqfd.fd = irq_event_fd;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IRQFD, &irqfd));
+
+	ioevent_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(ioevent_fd, 0);
+	ioeventfd.fd = ioevent_fd;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+
+	EXPECT_EQ(0, close(irq_event_fd));
+	EXPECT_EQ(0, close(ioevent_fd));
+	EXPECT_EQ(0, close(partition_fd));
+}
+
+TEST_F(mshv_partition, partition_vp_lifecycle)
+{
+	struct mshv_create_vp create_vp = {};
+	struct mshv_get_set_vp_state state = {};
+	long page_size;
+	void *intercept_page;
+	void *register_page;
+	void *state_page;
+	void *mapping;
+	int partition_fd;
+	int vp_fd;
+
+	partition_fd = create_partition(self->fd,
+					1ULL << MSHV_PT_BIT_LAPIC);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
+	expect_cloexec(_metadata, partition_fd);
+
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL))
+		TH_LOG("MSHV_INITIALIZE_PARTITION failed: %s", strerror(errno));
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL));
+
+	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	ASSERT_GE(vp_fd, 0)
+		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
+	expect_cloexec(_metadata, vp_fd);
+
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_VP,
+			   &create_vp, EEXIST);
+	create_vp.vp_index = UINT32_MAX;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_VP,
+			   &create_vp, EINVAL);
+
+	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, NULL,
+			   EFAULT);
+	expect_ioctl_errno(_metadata, vp_fd, MSHV_SET_VP_STATE, NULL,
+			   EFAULT);
+	state.type = MSHV_VP_STATE_COUNT;
+	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
+			   EINVAL);
+
+	page_size = sysconf(_SC_PAGESIZE);
+	ASSERT_GT(page_size, 0);
+
+	errno = 0;
+	mapping = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED, vp_fd,
+		       MSHV_VP_MMAP_OFFSET_COUNT * page_size);
+	EXPECT_EQ(MAP_FAILED, mapping);
+	EXPECT_EQ(EINVAL, errno);
+
+	errno = 0;
+	mapping = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED, vp_fd,
+		       MSHV_VP_MMAP_OFFSET_GHCB * page_size);
+	EXPECT_EQ(MAP_FAILED, mapping);
+	EXPECT_EQ(ENODEV, errno);
+
+	intercept_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED,
+			      vp_fd,
+			      MSHV_VP_MMAP_OFFSET_INTERCEPT_MESSAGE * page_size);
+	ASSERT_NE(MAP_FAILED, intercept_page);
+	ASSERT_EQ(0, mlock(intercept_page, MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, munlock(intercept_page, MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, munmap(intercept_page, MSHV_HV_PAGE_SIZE));
+
+	register_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED,
+			     vp_fd,
+			     MSHV_VP_MMAP_OFFSET_REGISTERS * page_size);
+	ASSERT_NE(MAP_FAILED, register_page);
+	ASSERT_EQ(0, mlock(register_page, MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, munlock(register_page, MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, munmap(register_page, MSHV_HV_PAGE_SIZE));
+
+	ASSERT_EQ(0, close(partition_fd));
+	partition_fd = -1;
 
 	state_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
 			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	ASSERT_NE(MAP_FAILED, state_page);
-	state.buf_ptr = (uintptr_t)state_page;
-	ASSERT_EQ(0, ioctl(vp_dup, MSHV_GET_VP_STATE, &state))
-		TH_LOG("MSHV_GET_VP_STATE through duplicate fd failed: %s",
-		       strerror(errno));
 
+	state = (struct mshv_get_set_vp_state) {
+		.type = MSHV_VP_STATE_LAPIC,
+		.buf_sz = MSHV_HV_PAGE_SIZE - 1,
+		.buf_ptr = (uintptr_t)state_page,
+	};
+	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
+			   EINVAL);
+	state.buf_sz = MSHV_HV_PAGE_SIZE;
+	state.buf_ptr++;
+	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
+			   EINVAL);
+	state.buf_ptr--;
+	state.rsvd[0] = 1;
+	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
+			   EINVAL);
+	state.rsvd[0] = 0;
+
+	state.buf_sz = MSHV_HV_PAGE_SIZE;
+	state.buf_ptr = (uintptr_t)state_page;
+	ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_STATE, &state))
+		TH_LOG("MSHV_GET_VP_STATE failed: %s", strerror(errno));
+	EXPECT_EQ((__u32)MSHV_HV_PAGE_SIZE, state.buf_sz);
+	ASSERT_EQ(0, ioctl(vp_fd, MSHV_SET_VP_STATE, &state))
+		TH_LOG("MSHV_SET_VP_STATE failed: %s", strerror(errno));
 	EXPECT_EQ(0, munmap(state_page, MSHV_HV_PAGE_SIZE));
-	EXPECT_EQ(0, close(vp_dup));
+
+	EXPECT_EQ(0, close(vp_fd));
 }
 
 static const struct mshv_device_attr mshv_device_file_add = {
@@ -957,228 +1205,6 @@ TEST_F(mshv_device, device_ioctl_validation)
 		EXPECT_EQ(-1, fd);
 		ASSERT_EQ(0, ioctl(self->device.fd, MSHV_HAS_DEVICE_ATTR, &attr));
 	}
-}
-
-TEST_F(mshv, partition_ioctl_validation)
-{
-	struct mshv_user_mem_region mem = {};
-	struct mshv_user_irq_table routing = {};
-	struct mshv_gpap_access_bitmap bitmap = {};
-	struct mshv_user_irqfd irqfd = {};
-	struct mshv_user_ioeventfd ioeventfd = {};
-	__u8 bitmap_buf;
-	int partition_fd;
-
-	partition_fd = create_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
-
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_INVALID_IOCTL, NULL,
-			   ENOTTY);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   NULL, EFAULT);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_VP, NULL,
-			   EFAULT);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IRQFD, NULL,
-			   EFAULT);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD, NULL,
-			   EFAULT);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_ROOT_HVCALL, NULL,
-			   EFAULT);
-
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EINVAL);
-
-	mem.size = MSHV_HV_PAGE_SIZE;
-	mem.userspace_addr = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EINVAL);
-
-	mem.userspace_addr = 0;
-	mem.guest_pfn = UINT64_MAX;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EINVAL);
-
-	mem.guest_pfn = 0;
-	mem.size = 2 * MSHV_HV_PAGE_SIZE;
-	mem.userspace_addr = UINT64_MAX & ~(MSHV_HV_PAGE_SIZE - 1);
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EINVAL);
-
-	mem.size--;
-	mem.userspace_addr = 0;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EINVAL);
-
-	mem.size = MSHV_HV_PAGE_SIZE;
-	mem.flags = 1U << MSHV_SET_MEM_BIT_COUNT;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EINVAL);
-
-	mem.flags = 0;
-	mem.rsvd[0] = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, EINVAL);
-
-	mem.rsvd[0] = 0;
-	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &mem, ENOENT);
-
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
-			   NULL, EFAULT);
-	routing.rsvd = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
-			   &routing, EINVAL);
-
-	expect_ioctl_errno(_metadata, partition_fd,
-			   MSHV_GET_GPAP_ACCESS_BITMAP, NULL, EFAULT);
-	expect_ioctl_errno(_metadata, partition_fd,
-			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
-
-	bitmap.page_count = 1;
-	bitmap.bitmap_ptr = (uintptr_t)&bitmap_buf;
-	bitmap.access_type = MSHV_GPAP_ACCESS_TYPE_COUNT;
-	expect_ioctl_errno(_metadata, partition_fd,
-			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
-	bitmap.access_type = MSHV_GPAP_ACCESS_TYPE_ACCESSED;
-	bitmap.access_op = MSHV_GPAP_ACCESS_OP_COUNT;
-	expect_ioctl_errno(_metadata, partition_fd,
-			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
-	bitmap.access_op = MSHV_GPAP_ACCESS_OP_NOOP;
-	bitmap.rsvd[0] = 1;
-	expect_ioctl_errno(_metadata, partition_fd,
-			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
-	bitmap.rsvd[0] = 0;
-	bitmap.gpap_base = UINT64_MAX;
-	expect_ioctl_errno(_metadata, partition_fd,
-			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, EINVAL);
-	bitmap.gpap_base = 0;
-	bitmap.page_count = UINT64_MAX;
-	expect_ioctl_errno(_metadata, partition_fd,
-			   MSHV_GET_GPAP_ACCESS_BITMAP, &bitmap, E2BIG);
-
-	irqfd.flags = 1U << MSHV_IRQFD_BIT_COUNT;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IRQFD, &irqfd,
-			   EINVAL);
-
-	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_COUNT;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
-			   &ioeventfd, EINVAL);
-
-	EXPECT_EQ(0, close(partition_fd));
-}
-
-TEST_F(mshv, guest_memory_lifecycle)
-{
-	struct mshv_test_memory memory = {
-		.region = {
-			.size = MSHV_HV_PAGE_SIZE,
-			.flags = (1U << MSHV_SET_MEM_BIT_WRITABLE) |
-				 (1U << MSHV_SET_MEM_BIT_EXECUTABLE),
-		},
-	};
-	struct mshv_user_mem_region unmap;
-	int partition_fd;
-
-	partition_fd = create_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL))
-		TH_LOG("MSHV_INITIALIZE_PARTITION failed: %s", strerror(errno));
-
-	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
-		TH_LOG("mapping guest memory failed: %s", strerror(errno));
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &memory.region, EEXIST);
-
-	unmap = memory.region;
-	unmap.size += MSHV_HV_PAGE_SIZE;
-	unmap.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &unmap, EINVAL);
-
-	unmap = memory.region;
-	unmap.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &unmap));
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
-			   &unmap, ENOENT);
-
-	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
-	EXPECT_EQ(0, close(partition_fd));
-}
-
-TEST_F(mshv, guest_memory_cleanup)
-{
-	struct mshv_test_memory memory = {
-		.region = {
-			.size = MSHV_HV_PAGE_SIZE,
-			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
-		},
-	};
-	__u32 *guest_mem;
-	int partition_fd;
-
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-
-	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
-		TH_LOG("mapping guest memory failed: %s", strerror(errno));
-	guest_mem = memory.addr;
-
-	ASSERT_EQ(0, close(partition_fd));
-	*guest_mem = 0x12345678;
-	EXPECT_EQ((__u32)0x12345678, *guest_mem);
-	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
-}
-
-TEST_F(mshv, guest_memory_munmap_invalidation)
-{
-	struct mshv_test_memory memory = {
-		.region = {
-			.size = 2 * MSHV_HV_PAGE_SIZE,
-			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
-		},
-	};
-	int partition_fd;
-
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
-		TH_LOG("mapping guest memory failed: %s", strerror(errno));
-
-	ASSERT_EQ(0, munmap(memory.addr, memory.region.size));
-	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
-
-	EXPECT_EQ(0, close(partition_fd));
-}
-
-TEST_F(mshv, guest_memory_partial_invalidation)
-{
-	struct mshv_test_memory memory = {
-		.region = {
-			.size = 3 * MSHV_HV_PAGE_SIZE,
-			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
-		},
-	};
-	int partition_fd;
-
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
-		TH_LOG("mapping guest memory failed: %s", strerror(errno));
-
-	ASSERT_EQ(0, mprotect((char *)memory.addr + MSHV_HV_PAGE_SIZE,
-			      MSHV_HV_PAGE_SIZE, PROT_NONE));
-
-	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
-	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
 #if defined(__x86_64__)
@@ -3267,31 +3293,6 @@ FIXTURE_TEARDOWN(mshv_ioeventfd)
 }
 
 /*
- * With an unmapped MMIO target and a dword IOEVENTFD without DATAMATCH,
- * a nonzero guest store must complete and signal once despite datamatch=0.
- * The registration request and guest input value must stay unchanged.
- */
-TEST_F_TIMEOUT(mshv_ioeventfd, ioeventfd_delivery, 20)
-{
-	const struct mshv_user_ioeventfd original = self->request;
-	int ret;
-
-	/* Hook up the IOEVENTFD for the guest. This register the MMIO target with the eventfd */
-	ret = ioctl(self->vm.partition_fd, MSHV_IOEVENTFD, &self->request);
-	if (ret < 0 && errno == EOPNOTSUPP)
-		SKIP(return, "IOEVENTFD doorbells are unavailable");
-	ASSERT_EQ(0, ret)
-		TH_LOG("assigning IOEVENTFD: %s", strerror(errno));
-	self->assigned = true;
-	EXPECT_EQ(0, memcmp(&original, &self->request, sizeof(original)));
-	/* Run the guest code that performs the IOEVENTFD write on MMIO */
-	ioeventfd_run_guest(_metadata, &self->runner, mshv_guest_ioeventfd_write32);
-	/* Verify that the guest completed the IOEVENTFD write and that the eventfd was signaled */
-	ioeventfd_expect_completion(_metadata, &self->runner);
-	ioeventfd_expect_notification(_metadata, self->request.fd, true);
-}
-
-/*
  * With an unmapped MMIO target and a dword DATAMATCH registration, the
  * matching guest store must complete and signal exactly once, without
  * changing the registration request or the guest input value.
@@ -3486,8 +3487,7 @@ static void mshv_test_expect_interrupt(struct __test_metadata *_metadata,
 		TH_LOG("unexpected handler marker %#x", control->vector);
 }
 
-FIXTURE(mshv_interrupt) {
-	int fd;
+struct mshv_interrupt_guest {
 	int event_fd;
 	bool irqfd_assigned;
 	__u32 apic_id;
@@ -3499,86 +3499,117 @@ FIXTURE(mshv_interrupt) {
 	void *scratch;
 };
 
-FIXTURE_SETUP(mshv_interrupt)
+static void interrupt_guest_reset(struct mshv_interrupt_guest *guest)
+{
+	*guest = (struct mshv_interrupt_guest) {
+		.event_fd = -1,
+		.vm = { .partition_fd = -1, .code = MAP_FAILED },
+		.vp = { .fd = -1, .control = MAP_FAILED },
+		.ivt = { .addr = MAP_FAILED },
+		.scratch = MAP_FAILED,
+	};
+}
+
+static bool interrupt_guest_setup(struct __test_metadata *_metadata,
+				  struct mshv_interrupt_guest *guest, int fd)
 {
 	struct mshv_test_ivt_entry *ivt;
 	const char *step;
 	size_t i;
 	int ret;
 
-	self->fd = -1;
-	self->event_fd = -1;
-	self->irqfd_assigned = false;
-	self->vm.partition_fd = -1;
-	self->vm.code = MAP_FAILED;
-	self->vp.fd = -1;
-	self->vp.control = MAP_FAILED;
-	self->ivt.addr = MAP_FAILED;
-	self->scratch = MAP_FAILED;
-	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
-		return;
-	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
-	ASSERT_EQ(0, mshv_test_vm_load_code(&self->vm));
-	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&self->vm));
-	self->ivt.region = (struct mshv_user_mem_region) {
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return false, "Interrupt guest requires 4 KiB host pages");
+	ASSERT_EQ(0, mshv_test_vm_init(&guest->vm, fd));
+	ASSERT_EQ(0, mshv_test_vm_load_code(&guest->vm));
+	ASSERT_EQ(0, mshv_test_vm_install_io_intercept(&guest->vm));
+	guest->ivt.region = (struct mshv_user_mem_region) {
 		.size = MSHV_HV_PAGE_SIZE,
 		.guest_pfn = MSHV_TEST_IVT_GPA / MSHV_HV_PAGE_SIZE,
 	};
-	ASSERT_EQ(0, mshv_test_memory_map(self->vm.partition_fd, &self->ivt, true));
-	ivt = self->ivt.addr;
+	ASSERT_EQ(0, mshv_test_memory_map(guest->vm.partition_fd, &guest->ivt, true));
+	ivt = guest->ivt.addr;
 	for (i = 0; i < MSHV_TEST_IVT_ENTRIES; i++) {
 		ivt[i].segment = MSHV_TEST_CODE_GPA >> 4;
 		ivt[i].offset = MSHV_TEST_CODE_OFFSET(mshv_guest_interrupt_unexpected);
 	}
 	ivt[MSHV_TEST_INTERRUPT_VECTOR].offset =
 		MSHV_TEST_CODE_OFFSET(mshv_guest_interrupt_handler);
-	ASSERT_EQ(0, mshv_test_vp_init(&self->vp, &self->vm, 0,
+	ASSERT_EQ(0, mshv_test_vp_init(&guest->vp, &guest->vm, 0,
 				      MSHV_TEST_START_CODE(mshv_guest_interrupt_start),
 				      MSHV_TEST_CONTROL_GPA));
-	self->control = (void *)self->vp.control;
-	self->control->vector = MSHV_TEST_POISON_U32;
-	ret = mshv_test_vp_setup_interrupts(self->vp.fd, MSHV_TEST_IVT_GPA,
-					   &self->apic_id, &step);
+	guest->control = (void *)guest->vp.control;
+	guest->control->vector = MSHV_TEST_POISON_U32;
+	ret = mshv_test_vp_setup_interrupts(guest->vp.fd, MSHV_TEST_IVT_GPA,
+					   &guest->apic_id, &step);
 	if (ret < 0 && errno == EOPNOTSUPP)
-		SKIP(return, "%s is unavailable", step);
+		SKIP(return false, "%s is unavailable", step);
 	ASSERT_EQ(0, ret)
 		TH_LOG("initializing interrupt VP at %s: %s", step, strerror(errno));
-	self->scratch = mmap(NULL, 2 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
+	guest->scratch = mmap(NULL, 2 * MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
 			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, self->scratch);
-	ASSERT_EQ(0, mprotect(self->scratch + MSHV_HV_PAGE_SIZE,
+	ASSERT_NE(MAP_FAILED, guest->scratch);
+	ASSERT_EQ(0, mprotect(guest->scratch + MSHV_HV_PAGE_SIZE,
 			      MSHV_HV_PAGE_SIZE, PROT_NONE));
+	return true;
 }
 
-FIXTURE_TEARDOWN(mshv_interrupt)
+static void interrupt_guest_destroy(struct __test_metadata *_metadata,
+				    struct mshv_interrupt_guest *guest)
 {
 	struct mshv_user_irqfd irqfd = {
-		.fd = self->event_fd,
+		.fd = guest->event_fd,
 		.gsi = MSHV_TEST_IRQFD_GSI,
 		.flags = 1U << MSHV_IRQFD_BIT_DEASSIGN,
 	};
 
 	_metadata->trigger = 0;
-	if (mshv_test_loop_stop_and_join(&self->runner, 2000)) {
+	if (mshv_test_loop_stop_and_join(&guest->runner, 2000)) {
 		TH_LOG("cannot join interrupt RUN worker: %s", strerror(errno));
 		_exit(KSFT_FAIL);
 	}
-	if (self->irqfd_assigned)
-		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
+	if (guest->irqfd_assigned)
+		EXPECT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_IRQFD, &irqfd))
 			TH_LOG("deassigning interrupt IRQFD: %s", strerror(errno));
-	if (self->event_fd >= 0)
-		EXPECT_EQ(0, close(self->event_fd));
-	EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp));
-	if (self->ivt.registered) {
-		self->ivt.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
-				   &self->ivt.region));
+	if (guest->event_fd >= 0)
+		EXPECT_EQ(0, close(guest->event_fd));
+	EXPECT_EQ(0, mshv_test_vp_destroy(&guest->vp));
+	if (guest->ivt.registered) {
+		guest->ivt.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &guest->ivt.region));
 	}
-	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
-	if (self->ivt.addr != MAP_FAILED)
-		EXPECT_EQ(0, munmap(self->ivt.addr, self->ivt.region.size));
-	if (self->scratch != MAP_FAILED)
-		EXPECT_EQ(0, munmap(self->scratch, 2 * MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, mshv_test_vm_destroy(&guest->vm));
+	if (guest->ivt.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(guest->ivt.addr, guest->ivt.region.size));
+	if (guest->scratch != MAP_FAILED)
+		EXPECT_EQ(0, munmap(guest->scratch, 2 * MSHV_HV_PAGE_SIZE));
+}
+
+FIXTURE(mshv_interrupt) {
+	int fd;
+	struct mshv_interrupt_guest guest;
+	struct mshv_assert_interrupt request;
+};
+
+FIXTURE_SETUP(mshv_interrupt)
+{
+	self->fd = -1;
+	interrupt_guest_reset(&self->guest);
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
+		return;
+	if (!interrupt_guest_setup(_metadata, &self->guest, self->fd))
+		return;
+	self->request = (struct mshv_assert_interrupt) {
+		.control = MSHV_TEST_INTERRUPT_FIXED_EDGE_PHYSICAL,
+		.dest_addr = self->guest.apic_id,
+		.vector = MSHV_TEST_INTERRUPT_VECTOR,
+	};
+}
+
+FIXTURE_TEARDOWN(mshv_interrupt)
+{
+	interrupt_guest_destroy(_metadata, &self->guest);
 	if (self->fd >= 0)
 		EXPECT_EQ(0, close(self->fd));
 }
@@ -3590,20 +3621,17 @@ FIXTURE_TEARDOWN(mshv_interrupt)
  */
 TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_delivery, 20)
 {
-	struct mshv_assert_interrupt request = {
-		.control = MSHV_TEST_INTERRUPT_FIXED_EDGE_PHYSICAL,
-		.dest_addr = self->apic_id,
-		.vector = MSHV_TEST_INTERRUPT_VECTOR,
-	};
+	struct mshv_interrupt_guest *guest = &self->guest;
+	struct mshv_assert_interrupt request = self->request;
 	const struct mshv_assert_interrupt original = request;
 
-	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
-	mshv_test_expect_loop_started(_metadata, &self->runner);
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ASSERT_INTERRUPT, &request))
+	ASSERT_EQ(0, mshv_test_vp_run_start(&guest->runner, &guest->vp));
+	mshv_test_expect_loop_started(_metadata, &guest->runner);
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_ASSERT_INTERRUPT, &request))
 		TH_LOG("injecting vector %#x to APIC %#x: %s",
-		       request.vector, self->apic_id, strerror(errno));
+		       request.vector, guest->apic_id, strerror(errno));
 	EXPECT_EQ(0, memcmp(&original, &request, sizeof(request)));
-	mshv_test_expect_interrupt(_metadata, &self->runner);
+	mshv_test_expect_interrupt(_metadata, &guest->runner);
 }
 
 /*
@@ -3614,46 +3642,43 @@ TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_delivery, 20)
  */
 TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_bad_address, 20)
 {
-	struct mshv_assert_interrupt request = {
-		.control = MSHV_TEST_INTERRUPT_FIXED_EDGE_PHYSICAL,
-		.dest_addr = self->apic_id,
-		.vector = MSHV_TEST_INTERRUPT_VECTOR,
-	};
-	const struct mshv_test_interrupt_control control = *self->control;
+	struct mshv_interrupt_guest *guest = &self->guest;
+	struct mshv_assert_interrupt request = self->request;
+	const struct mshv_test_interrupt_control control = *guest->control;
 	struct mshv_test_interrupt_state before, after;
 	const size_t prefix = sizeof(request) - 1;
-	void *partial = self->scratch + MSHV_HV_PAGE_SIZE - prefix;
-	void *bad_args[] = { NULL, self->scratch + MSHV_HV_PAGE_SIZE, partial };
+	void *partial = guest->scratch + MSHV_HV_PAGE_SIZE - prefix;
+	void *bad_args[] = { NULL, guest->scratch + MSHV_HV_PAGE_SIZE, partial };
 	__u8 readable[MSHV_HV_PAGE_SIZE];
 	const char *step;
 	size_t i;
 	int ret;
 
-	memset(self->scratch, MSHV_TEST_POISON_BYTE, MSHV_HV_PAGE_SIZE);
+	memset(guest->scratch, MSHV_TEST_POISON_BYTE, MSHV_HV_PAGE_SIZE);
 	memcpy(partial, &request, prefix);
-	memcpy(readable, self->scratch, sizeof(readable));
-	ret = mshv_test_vp_get_interrupt_state(self->vp.fd, &before, &step);
+	memcpy(readable, guest->scratch, sizeof(readable));
+	ret = mshv_test_vp_get_interrupt_state(guest->vp.fd, &before, &step);
 	if (ret < 0 && errno == EOPNOTSUPP)
 		SKIP(return, "%s is unavailable", step);
 	ASSERT_EQ(0, ret)
 		TH_LOG("reading initial interrupt state at %s: %s", step, strerror(errno));
 	for (i = 0; i < ARRAY_SIZE(bad_args); i++) {
-		expect_ioctl_errno(_metadata, self->vm.partition_fd,
+		expect_ioctl_errno(_metadata, guest->vm.partition_fd,
 				   MSHV_ASSERT_INTERRUPT, bad_args[i], EFAULT);
-		EXPECT_EQ(0, memcmp(readable, self->scratch, sizeof(readable)))
+		EXPECT_EQ(0, memcmp(readable, guest->scratch, sizeof(readable)))
 			TH_LOG("bad-address case %zu changed readable input", i);
-		EXPECT_EQ(0, memcmp(&control, self->control, sizeof(control)));
-		ret = mshv_test_vp_get_interrupt_state(self->vp.fd, &after, &step);
+		EXPECT_EQ(0, memcmp(&control, guest->control, sizeof(control)));
+		ret = mshv_test_vp_get_interrupt_state(guest->vp.fd, &after, &step);
 		ASSERT_EQ(0, ret)
 			TH_LOG("reading interrupt state at %s: %s", step, strerror(errno));
 		EXPECT_EQ(0, memcmp(&before, &after, sizeof(before)))
 			TH_LOG("bad-address case %zu changed pending interrupt state", i);
 	}
-	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
-	mshv_test_expect_loop_started(_metadata, &self->runner);
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ASSERT_INTERRUPT, &request))
+	ASSERT_EQ(0, mshv_test_vp_run_start(&guest->runner, &guest->vp));
+	mshv_test_expect_loop_started(_metadata, &guest->runner);
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_ASSERT_INTERRUPT, &request))
 		TH_LOG("valid injection after rejected requests: %s", strerror(errno));
-	mshv_test_expect_interrupt(_metadata, &self->runner);
+	mshv_test_expect_interrupt(_metadata, &guest->runner);
 }
 
 /*
@@ -3663,149 +3688,17 @@ TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_bad_address, 20)
  */
 TEST_F_TIMEOUT(mshv_interrupt, assert_interrupt_readonly_input, 20)
 {
-	const struct mshv_assert_interrupt request = {
-		.control = MSHV_TEST_INTERRUPT_FIXED_EDGE_PHYSICAL,
-		.dest_addr = self->apic_id,
-		.vector = MSHV_TEST_INTERRUPT_VECTOR,
-	};
+	struct mshv_interrupt_guest *guest = &self->guest;
+	const struct mshv_assert_interrupt request = self->request;
 
-	memcpy(self->scratch, &request, sizeof(request));
-	ASSERT_EQ(0, mprotect(self->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
-	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
-	mshv_test_expect_loop_started(_metadata, &self->runner);
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_ASSERT_INTERRUPT, self->scratch))
+	memcpy(guest->scratch, &request, sizeof(request));
+	ASSERT_EQ(0, mprotect(guest->scratch, MSHV_HV_PAGE_SIZE, PROT_READ));
+	ASSERT_EQ(0, mshv_test_vp_run_start(&guest->runner, &guest->vp));
+	mshv_test_expect_loop_started(_metadata, &guest->runner);
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_ASSERT_INTERRUPT, guest->scratch))
 		TH_LOG("injecting from read-only input: %s", strerror(errno));
-	EXPECT_EQ(0, memcmp(&request, self->scratch, sizeof(request)));
-	mshv_test_expect_interrupt(_metadata, &self->runner);
-}
-
-/*
- * With an interrupt-ready x86 VP and an assigned fixed-edge physical MSI
- * route, an eventfd write must reach the expected handler exactly once and
- * produce the expected I/O exit. Routing and IRQFD requests stay unchanged.
- */
-TEST_F_TIMEOUT(mshv_interrupt, irqfd_delivery, 20)
-{
-	struct mshv_test_irq_table routing = {
-		.nr = 1,
-		.entries[0] = {
-			.gsi = MSHV_TEST_IRQFD_GSI,
-			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE |
-				      (self->apic_id << MSHV_TEST_MSI_DEST_SHIFT),
-			.data = MSHV_TEST_INTERRUPT_VECTOR,
-		},
-	};
-	const struct mshv_test_irq_table original_routing = routing;
-	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
-	struct mshv_user_irqfd original_irqfd;
-	__u64 value = 1;
-
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
-		TH_LOG("installing IRQFD route to APIC %#x: %s",
-		       self->apic_id, strerror(errno));
-	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
-	self->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(self->event_fd, 0);
-	/* Assign the eventfd to the IRQFD structure */
-	irqfd.fd = self->event_fd;
-	original_irqfd = irqfd;
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
-		TH_LOG("assigning interrupt IRQFD: %s", strerror(errno));
-	self->irqfd_assigned = true;
-	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
-
-	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
-	mshv_test_expect_loop_started(_metadata, &self->runner);
-	/* Signal the eventfd to trigger the interrupt */
-	ASSERT_EQ((ssize_t)sizeof(value), write(self->event_fd, &value, sizeof(value)))
-		TH_LOG("signaling interrupt IRQFD: %s", strerror(errno));
-	mshv_test_expect_interrupt(_metadata, &self->runner);
-	errno = 0;
-	EXPECT_EQ((ssize_t)-1, read(self->event_fd, &value, sizeof(value)));
-	EXPECT_EQ(EAGAIN, errno);
-}
-
-/*
- * With a valid MSI route and a running interrupt-ready x86 VP, assigning an
- * eventfd whose initial count is one must deliver the expected interrupt
- * without another write. The guest must report one handler and the I/O exit.
- */
-TEST_F_TIMEOUT(mshv_interrupt, irqfd_pending_delivery, 20)
-{
-	struct mshv_test_irq_table routing = {
-		.nr = 1,
-		.entries[0] = {
-			.gsi = MSHV_TEST_IRQFD_GSI,
-			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE |
-				      (self->apic_id << MSHV_TEST_MSI_DEST_SHIFT),
-			.data = MSHV_TEST_INTERRUPT_VECTOR,
-		},
-	};
-	const struct mshv_test_irq_table original_routing = routing;
-	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
-	struct mshv_user_irqfd original_irqfd;
-
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
-		TH_LOG("installing pending IRQFD route to APIC %#x: %s",
-		       self->apic_id, strerror(errno));
-	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
-	self->event_fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(self->event_fd, 0);
-	irqfd.fd = self->event_fd;
-	original_irqfd = irqfd;
-	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
-	mshv_test_expect_loop_started(_metadata, &self->runner);
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
-		TH_LOG("assigning pre-signaled IRQFD: %s", strerror(errno));
-	self->irqfd_assigned = true;
-	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
-	mshv_test_expect_interrupt(_metadata, &self->runner);
-}
-
-/*
- * With an IRQFD already assigned to an alternate vector, replacing its MSI
- * route before signaling must deliver the new vector to the running x86 VP.
- * The old vector reaches the unexpected handler, so stale routing must fail.
- */
-TEST_F_TIMEOUT(mshv_interrupt, irqfd_routing_update_delivery, 20)
-{
-	struct mshv_test_irq_table routing = {
-		.nr = 1,
-		.entries[0] = {
-			.gsi = MSHV_TEST_IRQFD_GSI,
-			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE |
-				      (self->apic_id << MSHV_TEST_MSI_DEST_SHIFT),
-			.data = MSHV_TEST_IRQFD_STALE_VECTOR,
-		},
-	};
-	struct mshv_test_irq_table original_routing = routing;
-	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
-	struct mshv_user_irqfd original_irqfd;
-	const __u64 value = 1;
-
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
-		TH_LOG("installing initial IRQFD route to APIC %#x: %s",
-		       self->apic_id, strerror(errno));
-	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
-	self->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(self->event_fd, 0);
-	irqfd.fd = self->event_fd;
-	original_irqfd = irqfd;
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_IRQFD, &irqfd))
-		TH_LOG("assigning IRQFD before route replacement: %s", strerror(errno));
-	self->irqfd_assigned = true;
-	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
-
-	ASSERT_EQ(0, mshv_test_vp_run_start(&self->runner, &self->vp));
-	mshv_test_expect_loop_started(_metadata, &self->runner);
-	routing.entries[0].data = MSHV_TEST_INTERRUPT_VECTOR;
-	original_routing = routing;
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
-		TH_LOG("replacing IRQFD route: %s", strerror(errno));
-	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
-	ASSERT_EQ((ssize_t)sizeof(value), write(self->event_fd, &value, sizeof(value)))
-		TH_LOG("signaling IRQFD after route replacement: %s", strerror(errno));
-	mshv_test_expect_interrupt(_metadata, &self->runner);
+	EXPECT_EQ(0, memcmp(&request, guest->scratch, sizeof(request)));
+	mshv_test_expect_interrupt(_metadata, &guest->runner);
 }
 
 #define MSHV_TEST_MSR_WRITE_VALUE		0x0123456789abcdefULL
@@ -3939,6 +3832,8 @@ FIXTURE(mshv_msr) {
 	struct mshv_test_vm vm;
 	struct mshv_test_memory memory;
 	struct mshv_test_msr_control *control;
+	struct mshv_test_register_intercept_input input;
+	struct mshv_root_hvcall request;
 };
 
 FIXTURE_SETUP(mshv_msr)
@@ -4006,6 +3901,15 @@ FIXTURE_SETUP(mshv_msr)
 		}
 		if (j == ARRAY_SIZE(probes)) {
 			self->msr_index = candidates[i];
+			self->input = (struct mshv_test_register_intercept_input) {
+				.vp_index = MSHV_TEST_ANY_VP,
+				.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
+				.parameters.msr.msr_index = self->msr_index,
+			};
+			self->request = (struct mshv_root_hvcall) {
+				.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
+				.in_sz = sizeof(self->input),
+			};
 			TH_LOG("selected unimplemented MSR=%#x", self->msr_index);
 			return;
 		}
@@ -4038,21 +3942,12 @@ FIXTURE_TEARDOWN(mshv_msr)
  */
 TEST_F_TIMEOUT(mshv_msr, register_msr_read_zero, 20)
 {
-	struct mshv_test_register_intercept_input input = {
-		.vp_index = MSHV_TEST_ANY_VP,
-		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
-		.parameters.msr = {
-			.msr_index = self->msr_index,
-			.access_type = 1U << MSHV_TEST_ACCESS_READ,
-			.action = MSHV_TEST_MSR_READ_ZERO,
-		},
-	}, original;
-	struct mshv_root_hvcall request = {
-		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
-		.in_sz = sizeof(input),
-		.in_ptr = (uintptr_t)&input,
-	};
+	struct mshv_test_register_intercept_input input = self->input, original;
+	struct mshv_root_hvcall request = self->request;
 
+	input.parameters.msr.access_type = 1U << MSHV_TEST_ACCESS_READ;
+	input.parameters.msr.action = MSHV_TEST_MSR_READ_ZERO;
+	request.in_ptr = (uintptr_t)&input;
 	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_FAULT));
 	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
 	original = input;
@@ -4074,23 +3969,14 @@ TEST_F_TIMEOUT(mshv_msr, register_msr_read_zero, 20)
 TEST_F_TIMEOUT(mshv_msr, register_msr_ignore_write, 20)
 {
 	const __u64 values[] = { MSHV_TEST_MSR_WRITE_VALUE, MSHV_TEST_MSR_WRITE_VALUE_ALT };
-	struct mshv_test_register_intercept_input input = {
-		.vp_index = MSHV_TEST_ANY_VP,
-		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
-		.parameters.msr = {
-			.msr_index = self->msr_index,
-			.access_type = (1U << MSHV_TEST_ACCESS_READ) |
-				       (1U << MSHV_TEST_ACCESS_WRITE),
-			.action = MSHV_TEST_MSR_READ_ZERO,
-		},
-	}, original;
-	struct mshv_root_hvcall request = {
-		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
-		.in_sz = sizeof(input),
-		.in_ptr = (uintptr_t)&input,
-	};
+	struct mshv_test_register_intercept_input input = self->input, original;
+	struct mshv_root_hvcall request = self->request;
 	size_t i;
 
+	input.parameters.msr.access_type = (1U << MSHV_TEST_ACCESS_READ) |
+					   (1U << MSHV_TEST_ACCESS_WRITE);
+	input.parameters.msr.action = MSHV_TEST_MSR_READ_ZERO;
+	request.in_ptr = (uintptr_t)&input;
 	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_FAULT));
 	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
 	original = input;
@@ -4115,21 +4001,12 @@ TEST_F_TIMEOUT(mshv_msr, register_msr_ignore_write, 20)
  */
 TEST_F_TIMEOUT(mshv_msr, register_msr_fault_read, 20)
 {
-	struct mshv_test_register_intercept_input input = {
-		.vp_index = MSHV_TEST_ANY_VP,
-		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
-		.parameters.msr = {
-			.msr_index = self->msr_index,
-			.access_type = 1U << MSHV_TEST_ACCESS_READ,
-			.action = MSHV_TEST_MSR_FAULT,
-		},
-	}, original;
-	struct mshv_root_hvcall request = {
-		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
-		.in_sz = sizeof(input),
-		.in_ptr = (uintptr_t)&input,
-	};
+	struct mshv_test_register_intercept_input input = self->input, original;
+	struct mshv_root_hvcall request = self->request;
 
+	input.parameters.msr.access_type = 1U << MSHV_TEST_ACCESS_READ;
+	input.parameters.msr.action = MSHV_TEST_MSR_FAULT;
+	request.in_ptr = (uintptr_t)&input;
 	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_READ_ZERO));
 	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
 	msr_expect_read_zero(_metadata, self->vp_fd, self->vp_index,
@@ -4153,21 +4030,12 @@ TEST_F_TIMEOUT(mshv_msr, register_msr_fault_read, 20)
 TEST_F_TIMEOUT(mshv_msr, register_msr_fault_write, 20)
 {
 	const __u64 value = MSHV_TEST_MSR_WRITE_VALUE;
-	struct mshv_test_register_intercept_input input = {
-		.vp_index = MSHV_TEST_ANY_VP,
-		.intercept_type = MSHV_TEST_INTERCEPT_TYPE_MSR_INDEX,
-		.parameters.msr = {
-			.msr_index = self->msr_index,
-			.access_type = 1U << MSHV_TEST_ACCESS_WRITE,
-			.action = MSHV_TEST_MSR_FAULT,
-		},
-	}, original;
-	struct mshv_root_hvcall request = {
-		.code = MSHV_TEST_HVCALL_REGISTER_INTERCEPT_RESULT,
-		.in_sz = sizeof(input),
-		.in_ptr = (uintptr_t)&input,
-	};
+	struct mshv_test_register_intercept_input input = self->input, original;
+	struct mshv_root_hvcall request = self->request;
 
+	input.parameters.msr.access_type = 1U << MSHV_TEST_ACCESS_WRITE;
+	input.parameters.msr.action = MSHV_TEST_MSR_FAULT;
+	request.in_ptr = (uintptr_t)&input;
 	ASSERT_TRUE(msr_set_default_action(_metadata, &self->vm, MSHV_TEST_MSR_READ_ZERO));
 	msr_new_vp(_metadata, &self->vm, &self->vp_fd, &self->vp_index);
 	/* Attempt a WRMSR with the ignore-write default action. */
@@ -4957,15 +4825,6 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_empty, 20)
 	scrub_expect_vp_state(_metadata, self->vp[0].fd);
 }
 
-TEST_F_TIMEOUT(mshv_scrub, partition_scrub_idle_vp, 20)
-{
-	ASSERT_EQ(0, mshv_test_vp_init(&self->vp[0], &self->vm, 0,
-				      MSHV_TEST_START_CODE(mshv_guest_io_start),
-				      MSHV_TEST_CONTROL_GPA));
-	ASSERT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SCRUB_PARTITION, 0));
-	scrub_expect_vp_state(_metadata, self->vp[0].fd);
-}
-
 TEST_F_TIMEOUT(mshv_scrub, partition_scrub_sparse_vps, 20)
 {
 	struct mshv_run_vp exit;
@@ -5057,7 +4916,142 @@ TEST_F_TIMEOUT(mshv_scrub, partition_scrub_busy_unwind, 20)
 	mshv_test_expect_io(_metadata, &self->vp[0], &exit);
 }
 
-TEST_F(mshv, guest_memory_file_backed_cow)
+#endif /* __x86_64__ */
+
+FIXTURE(mshv_memory)
+{
+	int fd;
+};
+
+FIXTURE_SETUP(mshv_memory)
+{
+	self->fd = -1;
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+}
+
+FIXTURE_TEARDOWN(mshv_memory)
+{
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
+TEST_F(mshv_memory, guest_memory_lifecycle)
+{
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = MSHV_HV_PAGE_SIZE,
+			.flags = (1U << MSHV_SET_MEM_BIT_WRITABLE) |
+				 (1U << MSHV_SET_MEM_BIT_EXECUTABLE),
+		},
+	};
+	struct mshv_user_mem_region unmap;
+	int partition_fd;
+
+	partition_fd = create_partition(self->fd, 0);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL))
+		TH_LOG("MSHV_INITIALIZE_PARTITION failed: %s", strerror(errno));
+
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &memory.region, EEXIST);
+
+	unmap = memory.region;
+	unmap.size += MSHV_HV_PAGE_SIZE;
+	unmap.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &unmap, EINVAL);
+
+	unmap = memory.region;
+	unmap.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &unmap));
+	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_GUEST_MEMORY,
+			   &unmap, ENOENT);
+
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
+	EXPECT_EQ(0, close(partition_fd));
+}
+
+TEST_F(mshv_memory, guest_memory_cleanup)
+{
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
+	};
+	__u32 *guest_mem;
+	int partition_fd;
+
+	partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
+	guest_mem = memory.addr;
+
+	ASSERT_EQ(0, close(partition_fd));
+	*guest_mem = 0x12345678;
+	EXPECT_EQ((__u32)0x12345678, *guest_mem);
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
+}
+
+TEST_F(mshv_memory, guest_memory_munmap_invalidation)
+{
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = 2 * MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
+	};
+	int partition_fd;
+
+	partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
+
+	ASSERT_EQ(0, munmap(memory.addr, memory.region.size));
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+
+	EXPECT_EQ(0, close(partition_fd));
+}
+
+TEST_F(mshv_memory, guest_memory_partial_invalidation)
+{
+	struct mshv_test_memory memory = {
+		.region = {
+			.size = 3 * MSHV_HV_PAGE_SIZE,
+			.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+		},
+	};
+	int partition_fd;
+
+	partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+	ASSERT_EQ(0, mshv_test_memory_map(partition_fd, &memory, false))
+		TH_LOG("mapping guest memory failed: %s", strerror(errno));
+
+	ASSERT_EQ(0, mprotect((char *)memory.addr + MSHV_HV_PAGE_SIZE,
+			      MSHV_HV_PAGE_SIZE, PROT_NONE));
+
+	memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &memory.region));
+	EXPECT_EQ(0, munmap(memory.addr, memory.region.size));
+	EXPECT_EQ(0, close(partition_fd));
+}
+
+#if defined(__x86_64__)
+
+TEST_F(mshv_memory, guest_memory_file_backed_cow)
 {
 	const size_t code_size = mshv_guest_code_end - mshv_guest_code_start;
 	const __u8 zeros[2 * MSHV_HV_PAGE_SIZE] = {};
@@ -5154,13 +5148,13 @@ TEST_F(mshv, guest_memory_file_backed_cow)
 	EXPECT_EQ(0, close(file_fd));
 }
 #else
-TEST_F(mshv, guest_memory_file_backed_cow)
+TEST_F(mshv_memory, guest_memory_file_backed_cow)
 {
 	SKIP(return, "COW guest currently requires x86-64");
 }
 #endif
 
-TEST_F(mshv, guest_memory_file_backed_cow_host)
+TEST_F(mshv_memory, guest_memory_file_backed_cow_host)
 {
 	const __u8 zeros[2 * MSHV_HV_PAGE_SIZE] = {};
 	struct mshv_user_mem_region mem = {
@@ -5242,7 +5236,7 @@ TEST_F(mshv, guest_memory_file_backed_cow_host)
 	EXPECT_EQ(0, close(file_fd));
 }
 
-TEST_F(mshv, guest_memory_file_backed_readonly)
+TEST_F(mshv_memory, guest_memory_file_backed_readonly)
 {
 	struct mshv_user_mem_region mem = {
 		.size = MSHV_HV_PAGE_SIZE,
@@ -5270,7 +5264,7 @@ TEST_F(mshv, guest_memory_file_backed_readonly)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, guest_memory_aliases)
+TEST_F(mshv_memory, guest_memory_aliases)
 {
 	struct mshv_user_mem_region mem = {
 		.size = MSHV_HV_PAGE_SIZE,
@@ -5311,7 +5305,7 @@ TEST_F(mshv, guest_memory_aliases)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, guest_memory_boundaries)
+TEST_F(mshv_memory, guest_memory_boundaries)
 {
 	struct mshv_user_mem_region mem = {
 		.size = 2 * MSHV_HV_PAGE_SIZE,
@@ -5365,19 +5359,41 @@ TEST_F(mshv, guest_memory_boundaries)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, msi_routing)
+FIXTURE(mshv_msi)
+{
+	int fd;
+	int partition_fd;
+};
+
+FIXTURE_SETUP(mshv_msi)
+{
+	self->fd = -1;
+	self->partition_fd = -1;
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+
+	self->partition_fd = create_partition(self->fd, 0);
+	ASSERT_GE(self->partition_fd, 0)
+		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
+}
+
+FIXTURE_TEARDOWN(mshv_msi)
+{
+	if (self->partition_fd >= 0)
+		EXPECT_EQ(0, close(self->partition_fd));
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
+TEST_F(mshv_msi, msi_routing)
 {
 	struct mshv_test_irq_table routing = {};
-	int partition_fd;
 
-	partition_fd = create_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
-
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_MSI_ROUTING, &routing));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_MSI_ROUTING, &routing));
 
 	routing.nr = UINT32_MAX;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_MSI_ROUTING,
 			   &routing, EINVAL);
 
 	routing = (struct mshv_test_irq_table) {
@@ -5388,34 +5404,33 @@ TEST_F(mshv, msi_routing)
 			.data = 0x40,
 		},
 	};
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_MSI_ROUTING, &routing));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_MSI_ROUTING, &routing));
 
 	routing.entries[0].address_hi = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_MSI_ROUTING,
 			   &routing, EINVAL);
 	routing.entries[0].address_hi = 0;
 
 	routing.entries[0].gsi = UINT32_MAX;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_MSI_ROUTING,
 			   &routing, EINVAL);
 	routing.entries[0].gsi = 1;
 
 	routing.nr = 2;
 	routing.entries[1] = routing.entries[0];
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_MSI_ROUTING,
 			   &routing, EINVAL);
 
 	routing.entries[0].gsi = 0;
 	routing.entries[1] = routing.entries[0];
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_MSI_ROUTING,
 			   &routing, EINVAL);
 
 	routing.nr = 0;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_MSI_ROUTING, &routing));
-	EXPECT_EQ(0, close(partition_fd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_MSI_ROUTING, &routing));
 }
 
-TEST_F(mshv, msi_routing_boundaries)
+TEST_F(mshv_msi, msi_routing_boundaries)
 {
 	struct mshv_test_irq_table routing = {
 		.nr = 2,
@@ -5432,30 +5447,18 @@ TEST_F(mshv, msi_routing_boundaries)
 			},
 		},
 	};
-	int partition_fd;
 
-	partition_fd = create_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
-
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_MSI_ROUTING, &routing));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_MSI_ROUTING, &routing));
 	routing.nr = 0;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_MSI_ROUTING, &routing));
-
-	EXPECT_EQ(0, close(partition_fd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_MSI_ROUTING, &routing));
 }
 
-TEST_F(mshv, msi_routing_maximum)
+TEST_F(mshv_msi, msi_routing_maximum)
 {
 	const __u32 route_count = MSHV_TEST_MAX_GSI + 1;
 	struct mshv_user_irq_table *routing;
 	size_t routing_size;
-	int partition_fd;
 	__u32 i;
-
-	partition_fd = create_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
 
 	routing_size = sizeof(*routing) +
 		       route_count * sizeof(routing->entries[0]);
@@ -5468,24 +5471,18 @@ TEST_F(mshv, msi_routing_maximum)
 		routing->entries[i].data = 0x40;
 	}
 
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_MSI_ROUTING, routing));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_MSI_ROUTING, routing));
 	routing->nr = 0;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_MSI_ROUTING, routing));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_SET_MSI_ROUTING, routing));
 
 	free(routing);
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, msi_routing_entries_fault)
+TEST_F(mshv_msi, msi_routing_entries_fault)
 {
 	struct mshv_user_irq_table *routing;
 	void *mapping;
-	int partition_fd;
 	long page_size;
-
-	partition_fd = create_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
 
 	page_size = sysconf(_SC_PAGESIZE);
 	ASSERT_GT(page_size, (long)sizeof(*routing));
@@ -5498,14 +5495,184 @@ TEST_F(mshv, msi_routing_entries_fault)
 	routing = (void *)((char *)mapping + page_size - sizeof(*routing));
 	routing->nr = 1;
 	routing->rsvd = 0;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_SET_MSI_ROUTING,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_SET_MSI_ROUTING,
 			   routing, EFAULT);
 
 	EXPECT_EQ(0, munmap(mapping, 2 * page_size));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_routing_updates)
+FIXTURE(mshv_irqfd) {
+	int fd;
+#if defined(__x86_64__)
+	struct mshv_interrupt_guest guest;
+#endif
+};
+
+FIXTURE_SETUP(mshv_irqfd)
+{
+	self->fd = -1;
+#if defined(__x86_64__)
+	interrupt_guest_reset(&self->guest);
+#endif
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+}
+
+FIXTURE_TEARDOWN(mshv_irqfd)
+{
+#if defined(__x86_64__)
+	interrupt_guest_destroy(_metadata, &self->guest);
+#endif
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
+#if defined(__x86_64__)
+
+/*
+ * With an interrupt-ready x86 VP and an assigned fixed-edge physical MSI
+ * route, an eventfd write must reach the expected handler exactly once and
+ * produce the expected I/O exit. Routing and IRQFD requests stay unchanged.
+ */
+TEST_F_TIMEOUT(mshv_irqfd, irqfd_delivery, 20)
+{
+	struct mshv_interrupt_guest *guest = &self->guest;
+	struct mshv_test_irq_table routing = {
+		.nr = 1,
+		.entries[0] = {
+			.gsi = MSHV_TEST_IRQFD_GSI,
+			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE,
+			.data = MSHV_TEST_INTERRUPT_VECTOR,
+		},
+	};
+	struct mshv_test_irq_table original_routing;
+	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
+	struct mshv_user_irqfd original_irqfd;
+	__u64 value = 1;
+
+	if (!interrupt_guest_setup(_metadata, guest, self->fd))
+		return;
+	routing.entries[0].address_lo |= guest->apic_id << MSHV_TEST_MSI_DEST_SHIFT;
+	original_routing = routing;
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("installing IRQFD route to APIC %#x: %s",
+		       guest->apic_id, strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	guest->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(guest->event_fd, 0);
+	/* Assign the eventfd to the IRQFD structure */
+	irqfd.fd = guest->event_fd;
+	original_irqfd = irqfd;
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_IRQFD, &irqfd))
+		TH_LOG("assigning interrupt IRQFD: %s", strerror(errno));
+	guest->irqfd_assigned = true;
+	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
+
+	ASSERT_EQ(0, mshv_test_vp_run_start(&guest->runner, &guest->vp));
+	mshv_test_expect_loop_started(_metadata, &guest->runner);
+	/* Signal the eventfd to trigger the interrupt */
+	ASSERT_EQ((ssize_t)sizeof(value), write(guest->event_fd, &value, sizeof(value)))
+		TH_LOG("signaling interrupt IRQFD: %s", strerror(errno));
+	mshv_test_expect_interrupt(_metadata, &guest->runner);
+	errno = 0;
+	EXPECT_EQ((ssize_t)-1, read(guest->event_fd, &value, sizeof(value)));
+	EXPECT_EQ(EAGAIN, errno);
+}
+
+/*
+ * With a valid MSI route and a running interrupt-ready x86 VP, assigning an
+ * eventfd whose initial count is one must deliver the expected interrupt
+ * without another write. The guest must report one handler and the I/O exit.
+ */
+TEST_F_TIMEOUT(mshv_irqfd, irqfd_pending_delivery, 20)
+{
+	struct mshv_interrupt_guest *guest = &self->guest;
+	struct mshv_test_irq_table routing = {
+		.nr = 1,
+		.entries[0] = {
+			.gsi = MSHV_TEST_IRQFD_GSI,
+			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE,
+			.data = MSHV_TEST_INTERRUPT_VECTOR,
+		},
+	};
+	struct mshv_test_irq_table original_routing;
+	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
+	struct mshv_user_irqfd original_irqfd;
+
+	if (!interrupt_guest_setup(_metadata, guest, self->fd))
+		return;
+	routing.entries[0].address_lo |= guest->apic_id << MSHV_TEST_MSI_DEST_SHIFT;
+	original_routing = routing;
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("installing pending IRQFD route to APIC %#x: %s",
+		       guest->apic_id, strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	guest->event_fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(guest->event_fd, 0);
+	irqfd.fd = guest->event_fd;
+	original_irqfd = irqfd;
+	ASSERT_EQ(0, mshv_test_vp_run_start(&guest->runner, &guest->vp));
+	mshv_test_expect_loop_started(_metadata, &guest->runner);
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_IRQFD, &irqfd))
+		TH_LOG("assigning pre-signaled IRQFD: %s", strerror(errno));
+	guest->irqfd_assigned = true;
+	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
+	mshv_test_expect_interrupt(_metadata, &guest->runner);
+}
+
+/*
+ * With an IRQFD already assigned to an alternate vector, replacing its MSI
+ * route before signaling must deliver the new vector to the running x86 VP.
+ * The old vector reaches the unexpected handler, so stale routing must fail.
+ */
+TEST_F_TIMEOUT(mshv_irqfd, irqfd_routing_update_delivery, 20)
+{
+	struct mshv_interrupt_guest *guest = &self->guest;
+	struct mshv_test_irq_table routing = {
+		.nr = 1,
+		.entries[0] = {
+			.gsi = MSHV_TEST_IRQFD_GSI,
+			.address_lo = MSHV_TEST_MSI_ADDRESS_BASE,
+			.data = MSHV_TEST_IRQFD_STALE_VECTOR,
+		},
+	};
+	struct mshv_test_irq_table original_routing;
+	struct mshv_user_irqfd irqfd = { .gsi = MSHV_TEST_IRQFD_GSI };
+	struct mshv_user_irqfd original_irqfd;
+	const __u64 value = 1;
+
+	if (!interrupt_guest_setup(_metadata, guest, self->fd))
+		return;
+	routing.entries[0].address_lo |= guest->apic_id << MSHV_TEST_MSI_DEST_SHIFT;
+	original_routing = routing;
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("installing initial IRQFD route to APIC %#x: %s",
+		       guest->apic_id, strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	guest->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(guest->event_fd, 0);
+	irqfd.fd = guest->event_fd;
+	original_irqfd = irqfd;
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_IRQFD, &irqfd))
+		TH_LOG("assigning IRQFD before route replacement: %s", strerror(errno));
+	guest->irqfd_assigned = true;
+	EXPECT_EQ(0, memcmp(&original_irqfd, &irqfd, sizeof(irqfd)));
+
+	ASSERT_EQ(0, mshv_test_vp_run_start(&guest->runner, &guest->vp));
+	mshv_test_expect_loop_started(_metadata, &guest->runner);
+	routing.entries[0].data = MSHV_TEST_INTERRUPT_VECTOR;
+	original_routing = routing;
+	ASSERT_EQ(0, ioctl(guest->vm.partition_fd, MSHV_SET_MSI_ROUTING, &routing))
+		TH_LOG("replacing IRQFD route: %s", strerror(errno));
+	EXPECT_EQ(0, memcmp(&original_routing, &routing, sizeof(routing)));
+	ASSERT_EQ((ssize_t)sizeof(value), write(guest->event_fd, &value, sizeof(value)))
+		TH_LOG("signaling IRQFD after route replacement: %s", strerror(errno));
+	mshv_test_expect_interrupt(_metadata, &guest->runner);
+}
+
+#endif
+
+TEST_F(mshv_irqfd, irqfd_routing_updates)
 {
 	struct mshv_test_irq_table routing = {
 		.nr = 1,
@@ -5543,7 +5710,7 @@ TEST_F(mshv, irqfd_routing_updates)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_gsi_boundaries)
+TEST_F(mshv_irqfd, irqfd_gsi_boundaries)
 {
 	struct mshv_user_irqfd irqfd = {
 		.gsi = MSHV_TEST_MAX_GSI,
@@ -5571,7 +5738,7 @@ TEST_F(mshv, irqfd_gsi_boundaries)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_signal_before_vp)
+TEST_F(mshv_irqfd, irqfd_signal_before_vp)
 {
 	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_test_irq_table routing = {
@@ -5621,7 +5788,7 @@ TEST_F(mshv, irqfd_signal_before_vp)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_vp_creation_race)
+TEST_F(mshv_irqfd, irqfd_vp_creation_race)
 {
 	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_test_irq_table routing = {
@@ -5676,7 +5843,7 @@ TEST_F(mshv, irqfd_vp_creation_race)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_routing_race)
+TEST_F(mshv_irqfd, irqfd_routing_race)
 {
 	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_test_irq_table routing = {
@@ -5736,7 +5903,7 @@ TEST_F(mshv, irqfd_routing_race)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_resample)
+TEST_F(mshv_irqfd, irqfd_resample)
 {
 	struct mshv_test_irq_table routing = {
 		.nr = 1,
@@ -5794,7 +5961,7 @@ TEST_F(mshv, irqfd_resample)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_shared_resampler)
+TEST_F(mshv_irqfd, irqfd_shared_resampler)
 {
 	struct mshv_test_irq_table routing = {
 		.nr = 1,
@@ -5840,7 +6007,7 @@ TEST_F(mshv, irqfd_shared_resampler)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_signal)
+TEST_F(mshv_irqfd, irqfd_signal)
 {
 	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_test_irq_table routing = {
@@ -5888,7 +6055,7 @@ TEST_F(mshv, irqfd_signal)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_pending_event)
+TEST_F(mshv_irqfd, irqfd_pending_event)
 {
 	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_test_irq_table routing = {
@@ -5927,7 +6094,7 @@ TEST_F(mshv, irqfd_pending_event)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, shared_irqfd_rejected)
+TEST_F(mshv_irqfd, shared_irqfd_rejected)
 {
 	struct mshv_user_irqfd irqfd = {
 		.gsi = 1,
@@ -5962,7 +6129,7 @@ TEST_F(mshv, shared_irqfd_rejected)
 	EXPECT_EQ(0, close(partition_fd[0]));
 }
 
-TEST_F(mshv, duplicated_irqfd_descriptor)
+TEST_F(mshv_irqfd, duplicated_irqfd_descriptor)
 {
 	struct mshv_user_irqfd irqfd = {
 		.gsi = 1,
@@ -6002,7 +6169,7 @@ TEST_F(mshv, duplicated_irqfd_descriptor)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, irqfd_lifecycle)
+TEST_F(mshv_irqfd, irqfd_lifecycle)
 {
 	struct mshv_user_irqfd irqfd = {
 		.fd = -1,
@@ -6049,211 +6216,196 @@ TEST_F(mshv, irqfd_lifecycle)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, ioeventfd_lifecycle)
+FIXTURE(mshv_ioeventfd_config)
+{
+	int fd;
+	int partition_fd;
+	int event_fd;
+};
+
+FIXTURE_SETUP(mshv_ioeventfd_config)
+{
+	self->fd = -1;
+	self->partition_fd = -1;
+	self->event_fd = -1;
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+
+	self->partition_fd = create_initialized_partition(self->fd, 0);
+	ASSERT_GE(self->partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+	self->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(self->event_fd, 0);
+}
+
+FIXTURE_TEARDOWN(mshv_ioeventfd_config)
+{
+	if (self->event_fd >= 0)
+		EXPECT_EQ(0, close(self->event_fd));
+	if (self->partition_fd >= 0)
+		EXPECT_EQ(0, close(self->partition_fd));
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
+TEST_F(mshv_ioeventfd_config, ioeventfd_lifecycle)
 {
 	struct mshv_user_ioeventfd ioeventfd = {
 		.addr = 0x1000,
 		.len = 4,
 		.fd = -1,
 	};
-	int partition_fd;
-	int event_fd;
 	int null_fd;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-
 	ioeventfd.len = 3;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EINVAL);
 
 	ioeventfd.addr = UINT64_MAX;
 	ioeventfd.len = 2;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EINVAL);
 
 	ioeventfd.addr = 0x1000;
 	ioeventfd.len = 4;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EBADF);
 
 	null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 	ASSERT_GE(null_fd, 0);
 	ioeventfd.fd = null_fd;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EINVAL);
 	EXPECT_EQ(0, close(null_fd));
 
 	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_PIO;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EOPNOTSUPP);
 	ioeventfd.flags = 0;
 
 	ioeventfd.rsvd[0] = 1;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EINVAL);
 	ioeventfd.rsvd[0] = 0;
 
-	event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd, 0);
-	ioeventfd.fd = event_fd;
+	ioeventfd.fd = self->event_fd;
 	ioeventfd.datamatch = 0x1234;
 	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_DATAMATCH;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd))
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd))
 		TH_LOG("MSHV_IOEVENTFD assignment failed: %s",
 		       strerror(errno));
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EEXIST);
 
 	ioeventfd.datamatch++;
 	ioeventfd.flags |= 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, ENOENT);
 
 	ioeventfd.datamatch--;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, ENOENT);
-
-	EXPECT_EQ(0, close(event_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, ioeventfd_any_length)
+TEST_F(mshv_ioeventfd_config, ioeventfd_any_length)
 {
 	struct mshv_user_ioeventfd ioeventfd = {
 		.addr = 0x3000,
 		.len = 0,
 	};
-	int partition_fd;
-	int event_fd;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd, 0);
-	ioeventfd.fd = event_fd;
+	ioeventfd.fd = self->event_fd;
 
 	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_DATAMATCH;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EINVAL);
 	ioeventfd.flags = 0;
 
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
-
-	EXPECT_EQ(0, close(event_fd));
-	EXPECT_EQ(0, close(partition_fd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 }
 
-TEST_F(mshv, ioeventfd_natural_lengths)
+TEST_F(mshv_ioeventfd_config, ioeventfd_natural_lengths)
 {
 	const __u32 lengths[] = { 1, 2, 4, 8 };
 	struct mshv_user_ioeventfd ioeventfd = {
 		.datamatch = 0x12,
 		.flags = 1U << MSHV_IOEVENTFD_BIT_DATAMATCH,
 	};
-	int partition_fd;
-	int event_fd;
 	size_t i;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd, 0);
-	ioeventfd.fd = event_fd;
+	ioeventfd.fd = self->event_fd;
 
 	for (i = 0; i < ARRAY_SIZE(lengths); i++) {
 		ioeventfd.addr = 0x5000 + i * MSHV_HV_PAGE_SIZE;
 		ioeventfd.len = lengths[i];
-		ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd))
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd))
 			TH_LOG("assigning IOEVENTFD length %u failed: %s",
 			       lengths[i], strerror(errno));
 
 		ioeventfd.flags |= 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
-		ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+		ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 		ioeventfd.flags &= ~(1U << MSHV_IOEVENTFD_BIT_DEASSIGN);
 	}
-
-	EXPECT_EQ(0, close(event_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, duplicated_ioeventfd_descriptor)
+TEST_F(mshv_ioeventfd_config, duplicated_ioeventfd_descriptor)
 {
 	struct mshv_user_ioeventfd ioeventfd = {
 		.addr = 0x9000,
 		.len = 4,
 	};
-	int partition_fd;
 	int event_dup;
-	int event_fd;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd, 0);
-	event_dup = fcntl(event_fd, F_DUPFD_CLOEXEC, 0);
+	event_dup = fcntl(self->event_fd, F_DUPFD_CLOEXEC, 0);
 	ASSERT_GE(event_dup, 0);
 
-	ioeventfd.fd = event_fd;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ioeventfd.fd = self->event_fd;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 	ioeventfd.fd = event_dup;
 	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
 	ioeventfd.flags = 0;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
-	ioeventfd.fd = event_fd;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ioeventfd.fd = self->event_fd;
 	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
 	EXPECT_EQ(0, close(event_dup));
-	EXPECT_EQ(0, close(event_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, ioeventfd_zero_length_collision)
+TEST_F(mshv_ioeventfd_config, ioeventfd_zero_length_collision)
 {
 	struct mshv_user_ioeventfd ioeventfd = {
 		.addr = 0xa000,
 		.len = 0,
 	};
-	int partition_fd;
-	int event_fd[2];
+	int other_event_fd;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	event_fd[0] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd[0], 0);
-	event_fd[1] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd[1], 0);
+	other_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(other_event_fd, 0);
 
-	ioeventfd.fd = event_fd[0];
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ioeventfd.fd = self->event_fd;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
-	ioeventfd.fd = event_fd[1];
+	ioeventfd.fd = other_event_fd;
 	ioeventfd.len = 4;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EEXIST);
 
-	ioeventfd.fd = event_fd[0];
+	ioeventfd.fd = self->event_fd;
 	ioeventfd.len = 0;
 	ioeventfd.flags = 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
-	EXPECT_EQ(0, close(event_fd[1]));
-	EXPECT_EQ(0, close(event_fd[0]));
-	EXPECT_EQ(0, close(partition_fd));
+	EXPECT_EQ(0, close(other_event_fd));
 }
 
-TEST_F(mshv, ioeventfd_collisions)
+TEST_F(mshv_ioeventfd_config, ioeventfd_collisions)
 {
 	struct mshv_user_ioeventfd ioeventfd = {
 		.datamatch = 1,
@@ -6261,81 +6413,100 @@ TEST_F(mshv, ioeventfd_collisions)
 		.len = 4,
 		.flags = 1U << MSHV_IOEVENTFD_BIT_DATAMATCH,
 	};
-	int partition_fd;
-	int event_fd[2];
+	int other_event_fd;
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
+	other_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	ASSERT_GE(other_event_fd, 0);
 
-	event_fd[0] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd[0], 0);
-	event_fd[1] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(event_fd[1], 0);
+	ioeventfd.fd = self->event_fd;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
-	ioeventfd.fd = event_fd[0];
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
-
-	ioeventfd.fd = event_fd[1];
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	ioeventfd.fd = other_event_fd;
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EEXIST);
 
 	ioeventfd.datamatch = 2;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
-	ioeventfd.fd = event_fd[0];
+	ioeventfd.fd = self->event_fd;
 	ioeventfd.flags = 0;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_IOEVENTFD,
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
 			   &ioeventfd, EEXIST);
 
-	ioeventfd.fd = event_fd[1];
+	ioeventfd.fd = other_event_fd;
 	ioeventfd.datamatch = 2;
 	ioeventfd.flags = (1U << MSHV_IOEVENTFD_BIT_DATAMATCH) |
 			  (1U << MSHV_IOEVENTFD_BIT_DEASSIGN);
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
-	ioeventfd.fd = event_fd[0];
+	ioeventfd.fd = self->event_fd;
 	ioeventfd.datamatch = 1;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
 
-	EXPECT_EQ(0, close(event_fd[1]));
-	EXPECT_EQ(0, close(event_fd[0]));
-	EXPECT_EQ(0, close(partition_fd));
+	EXPECT_EQ(0, close(other_event_fd));
 }
 
-TEST_F(mshv, eventfd_cleanup_on_partition_close)
+#if defined(__x86_64__)
+#define MSHV_TEST_TRACKING_PAGES		3
+#define MSHV_TEST_TRACKING_TIMEOUT_MS	2000
+
+struct mshv_tracking_bitmap {
+	__u8 before;
+	__u8 bits;
+	__u8 after;
+};
+#endif
+
+FIXTURE(mshv_page_tracking)
 {
-	struct mshv_user_ioeventfd ioeventfd = {
-		.addr = 0x4000,
-		.len = 4,
-	};
-	struct mshv_user_irqfd irqfd = {
-		.gsi = 1,
-	};
-	int partition_fd;
-	int ioevent_fd;
-	int irq_event_fd;
+	int fd;
+#if defined(__x86_64__)
+	struct mshv_test_vm vm;
+	struct mshv_test_vp vp;
+	struct mshv_test_runner runner;
+	struct mshv_test_memory memory;
+	struct mshv_tracking_bitmap bitmap;
+#endif
+};
 
-	partition_fd = create_initialized_partition(self->fd, 0);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-
-	irq_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(irq_event_fd, 0);
-	irqfd.fd = irq_event_fd;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IRQFD, &irqfd));
-
-	ioevent_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	ASSERT_GE(ioevent_fd, 0);
-	ioeventfd.fd = ioevent_fd;
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_IOEVENTFD, &ioeventfd));
-
-	EXPECT_EQ(0, close(irq_event_fd));
-	EXPECT_EQ(0, close(ioevent_fd));
-	EXPECT_EQ(0, close(partition_fd));
+FIXTURE_SETUP(mshv_page_tracking)
+{
+	self->fd = -1;
+#if defined(__x86_64__)
+	self->vm.partition_fd = -1;
+	self->vm.code = MAP_FAILED;
+	self->vp.fd = -1;
+	self->vp.control = MAP_FAILED;
+	self->memory.addr = MAP_FAILED;
+	self->runner.vp = &self->vp;
+#endif
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
 }
 
-TEST_F(mshv, gpap_access_bitmap)
+FIXTURE_TEARDOWN(mshv_page_tracking)
+{
+#if defined(__x86_64__)
+	_metadata->trigger = 0;
+	if (mshv_test_loop_stop_and_join(&self->runner, MSHV_TEST_TRACKING_TIMEOUT_MS)) {
+		TH_LOG("cannot join tracking RUN worker: %s", strerror(errno));
+		_exit(KSFT_FAIL);
+	}
+	EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp));
+	if (self->memory.registered) {
+		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
+				   &self->memory.region));
+	}
+	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
+	if (self->memory.addr != MAP_FAILED)
+		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
+#endif
+	if (self->fd >= 0)
+		EXPECT_EQ(0, close(self->fd));
+}
+
+TEST_F(mshv_page_tracking, gpap_access_bitmap)
 {
 	struct mshv_test_memory memory = {
 		.region = {
@@ -6418,7 +6589,7 @@ TEST_F(mshv, gpap_access_bitmap)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, gpap_access_bitmap_multiple_pages)
+TEST_F(mshv_page_tracking, gpap_access_bitmap_multiple_pages)
 {
 	enum { PAGE_COUNT = 10 };
 	struct mshv_test_memory memory = {
@@ -6476,7 +6647,7 @@ TEST_F(mshv, gpap_access_bitmap_multiple_pages)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, gpap_access_bitmap_buffer_bounds)
+TEST_F(mshv_page_tracking, gpap_access_bitmap_buffer_bounds)
 {
 	enum { PAGE_COUNT = 9 };
 	struct {
@@ -6531,7 +6702,7 @@ TEST_F(mshv, gpap_access_bitmap_buffer_bounds)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, gpap_access_bitmap_batches)
+TEST_F(mshv_page_tracking, gpap_access_bitmap_batches)
 {
 	enum { PAGE_COUNT = 4096 };
 	struct mshv_test_memory memory = {
@@ -6581,7 +6752,7 @@ TEST_F(mshv, gpap_access_bitmap_batches)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, gpap_access_bitmap_subrange)
+TEST_F(mshv_page_tracking, gpap_access_bitmap_subrange)
 {
 	enum { PAGE_COUNT = 10 };
 	struct mshv_test_memory memory = {
@@ -6693,7 +6864,7 @@ static void gpap_bitmap_expect(struct __test_metadata *_metadata, int fd,
  * repeated bitmap NOOP reads of both access types must preserve every page's
  * state. This does not require the range-tracking hypercall or configuration.
  */
-TEST_F(mshv, gpap_access_bitmap_noop)
+TEST_F(mshv_page_tracking, gpap_access_bitmap_noop)
 {
 	const __u8 expected[] = { 0, 1, 3, 0 };
 	struct mshv_test_memory memory = {
@@ -6740,14 +6911,6 @@ TEST_F(mshv, gpap_access_bitmap_noop)
 }
 
 #if defined(__x86_64__)
-#define MSHV_TEST_TRACKING_PAGES		3
-#define MSHV_TEST_TRACKING_TIMEOUT_MS	2000
-
-struct mshv_tracking_bitmap {
-	__u8 before;
-	__u8 bits;
-	__u8 after;
-};
 
 /* Run the guest code that performs memory accesses for tracking tests. */
 static void tracking_run_guest(struct __test_metadata *_metadata,
@@ -6810,16 +6973,8 @@ static void tracking_expect_bitmap(struct __test_metadata *_metadata,
 		       original->access_type, original->access_op);
 }
 
-FIXTURE(mshv_page_tracking) {
-	int fd;
-	struct mshv_test_vm vm;
-	struct mshv_test_vp vp;
-	struct mshv_test_runner runner;
-	struct mshv_test_memory memory;
-	struct mshv_tracking_bitmap bitmap;
-};
-
-FIXTURE_SETUP(mshv_page_tracking)
+static bool tracking_setup_guest(struct __test_metadata *_metadata,
+				 FIXTURE_DATA(mshv_page_tracking) *self)
 {
 	struct mshv_gpap_access_bitmap args = {
 		.access_type = MSHV_GPAP_ACCESS_TYPE_ACCESSED,
@@ -6833,21 +6988,14 @@ FIXTURE_SETUP(mshv_page_tracking)
 	__u8 type;
 	int ret, error;
 
-	self->fd = -1;
-	self->vm.partition_fd = -1;
-	self->vm.code = MAP_FAILED;
-	self->vp.fd = -1;
-	self->vp.control = MAP_FAILED;
-	self->memory.addr = MAP_FAILED;
-	self->runner.vp = &self->vp;
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return false, "Tracking guest requires 4 KiB host pages");
 	memset(&self->bitmap, MSHV_TEST_POISON_BYTE, sizeof(self->bitmap));
-	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, true))
-		return;
 	ASSERT_EQ(0, mshv_test_vm_init(&self->vm, self->fd));
 	ret = enable_gpap_tracking(self->vm.partition_fd, &status);
 	error = errno;
 	if (ret < 0 && gpap_tracking_status_unsupported(status))
-		SKIP(return, "GPA page access tracking unsupported: status=%#x errno=%d",
+		SKIP(return false, "GPA page access tracking unsupported: status=%#x errno=%d",
 		     status, error);
 	ASSERT_EQ(0, ret)
 		TH_LOG("enabling GPA page access tracking: status=%#x errno=%d (%s)",
@@ -6885,26 +7033,7 @@ FIXTURE_SETUP(mshv_page_tracking)
 			TH_LOG("querying baseline access type %u: %s", type, strerror(errno));
 		tracking_expect_bitmap(_metadata, &original, &args, &self->bitmap, 0);
 	}
-}
-
-FIXTURE_TEARDOWN(mshv_page_tracking)
-{
-	_metadata->trigger = 0;
-	if (mshv_test_loop_stop_and_join(&self->runner, MSHV_TEST_TRACKING_TIMEOUT_MS)) {
-		TH_LOG("cannot join tracking RUN worker: %s", strerror(errno));
-		_exit(KSFT_FAIL);
-	}
-	EXPECT_EQ(0, mshv_test_vp_destroy(&self->vp));
-	if (self->memory.registered) {
-		self->memory.region.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
-		EXPECT_EQ(0, ioctl(self->vm.partition_fd, MSHV_SET_GUEST_MEMORY,
-				   &self->memory.region));
-	}
-	EXPECT_EQ(0, mshv_test_vm_destroy(&self->vm));
-	if (self->memory.addr != MAP_FAILED)
-		EXPECT_EQ(0, munmap(self->memory.addr, self->memory.region.size));
-	if (self->fd >= 0)
-		EXPECT_EQ(0, close(self->fd));
+	return true;
 }
 
 /*
@@ -6928,6 +7057,8 @@ TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_read, 20)
 	unsigned int pass;
 	__u8 type;
 
+	if (!tracking_setup_guest(_metadata, self))
+		return;
 	tracking_expect_guest_read(_metadata, &self->runner, MSHV_TEST_POISON_U32);
 	tracking_expect_memory(_metadata, &self->memory, MSHV_TEST_POISON_U32);
 	for (pass = 0; pass < 2; pass++) {
@@ -6966,6 +7097,8 @@ TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_write, 20)
 	unsigned int pass;
 	__u8 type;
 
+	if (!tracking_setup_guest(_metadata, self))
+		return;
 	tracking_run_guest(_metadata, &self->runner, mshv_guest_cow_write);
 	tracking_expect_memory(_metadata, &self->memory, value);
 	for (pass = 0; pass < 2; pass++) {
@@ -7009,6 +7142,8 @@ TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_read_after_clear, 20)
 	unsigned int pass;
 	__u8 type;
 
+	if (!tracking_setup_guest(_metadata, self))
+		return;
 	tracking_expect_guest_read(_metadata, &self->runner, MSHV_TEST_POISON_U32);
 	tracking_expect_memory(_metadata, &self->memory, MSHV_TEST_POISON_U32);
 	self->bitmap.bits = MSHV_TEST_POISON_BYTE;
@@ -7070,6 +7205,8 @@ TEST_F_TIMEOUT(mshv_page_tracking, gpap_guest_write_after_clear, 20)
 	unsigned int pass;
 	__u8 type;
 
+	if (!tracking_setup_guest(_metadata, self))
+		return;
 	tracking_run_guest(_metadata, &self->runner, mshv_guest_cow_write);
 	tracking_expect_memory(_metadata, &self->memory, value);
 	self->bitmap.bits = MSHV_TEST_POISON_BYTE;
@@ -7635,19 +7772,85 @@ TEST_F(mshv_range, range_access_output_faults)
 }
 #endif
 
-TEST_F(mshv, vp_mmap_length)
+FIXTURE(mshv_vp)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
+	int fd;
+	int partition_fd;
+};
+
+FIXTURE_SETUP(mshv_vp)
+{
+	self->fd = -1;
+	self->partition_fd = -1;
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+
+	self->partition_fd = create_initialized_partition(self->fd,
+							 1ULL << MSHV_PT_BIT_LAPIC);
+	ASSERT_GE(self->partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+}
+
+FIXTURE_TEARDOWN(mshv_vp)
+{
+	if (self->partition_fd >= 0)
+		EXPECT_EQ(0, close(self->partition_fd));
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
+TEST_F(mshv_vp, derived_fd_duplication)
+{
+	struct mshv_get_set_vp_state state = {
+		.type = MSHV_VP_STATE_LAPIC,
+		.buf_sz = MSHV_HV_PAGE_SIZE,
+	};
+	struct mshv_create_vp create_vp = {};
+	void *state_page;
+	int partition_dup;
+	int vp_dup;
+	int vp_fd;
+
+	partition_dup = fcntl(self->partition_fd, F_DUPFD_CLOEXEC, 0);
+	ASSERT_GE(partition_dup, 0);
+
+	vp_fd = ioctl(partition_dup, MSHV_CREATE_VP, &create_vp);
+	ASSERT_GE(vp_fd, 0)
+		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
+	vp_dup = fcntl(vp_fd, F_DUPFD_CLOEXEC, 0);
+	ASSERT_GE(vp_dup, 0);
+
+	EXPECT_EQ(0, close(self->partition_fd));
+	self->partition_fd = -1;
+	EXPECT_EQ(0, close(partition_dup));
+	EXPECT_EQ(0, close(vp_fd));
+
+	state_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, state_page);
+	state.buf_ptr = (uintptr_t)state_page;
+	ASSERT_EQ(0, ioctl(vp_dup, MSHV_GET_VP_STATE, &state))
+		TH_LOG("MSHV_GET_VP_STATE through duplicate fd failed: %s",
+		       strerror(errno));
+
+	EXPECT_EQ(0, munmap(state_page, MSHV_HV_PAGE_SIZE));
+	EXPECT_EQ(0, close(vp_dup));
+}
+
+/*
+ * With a LAPIC-enabled VP, two-page register and intercept-message mappings
+ * must fail with EINVAL. A single-page register mapping must succeed, but
+ * expanding it to two pages must fail.
+ */
+TEST_F(mshv_vp, vp_mmap_length)
+{
 	struct mshv_create_vp create_vp = {};
 	long page_size;
 	void *mapping;
-	int partition_fd;
 	int vp_fd;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd, 0)
 		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
 
@@ -7677,20 +7880,14 @@ TEST_F(mshv, vp_mmap_length)
 	EXPECT_EQ(0, munmap(mapping, MSHV_HV_PAGE_SIZE));
 
 	EXPECT_EQ(0, close(vp_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, vp_ioctl_validation)
+TEST_F(mshv_vp, vp_ioctl_validation)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_create_vp create_vp = {};
-	int partition_fd;
 	int vp_fd;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd, 0)
 		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
 
@@ -7698,23 +7895,17 @@ TEST_F(mshv, vp_ioctl_validation)
 			   ENOTTY);
 
 	EXPECT_EQ(0, close(vp_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, vp_mapping_survives_fd_close)
+TEST_F(mshv_vp, vp_mapping_survives_fd_close)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_create_vp create_vp = {};
 	long page_size;
 	void *intercept_page;
 	void *register_page;
-	int partition_fd;
 	int vp_fd;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd, 0)
 		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
 	page_size = sysconf(_SC_PAGESIZE);
@@ -7730,7 +7921,8 @@ TEST_F(mshv, vp_mapping_survives_fd_close)
 	ASSERT_NE(MAP_FAILED, register_page);
 
 	EXPECT_EQ(0, close(vp_fd));
-	EXPECT_EQ(0, close(partition_fd));
+	EXPECT_EQ(0, close(self->partition_fd));
+	self->partition_fd = -1;
 
 	ASSERT_EQ(0, mlock(intercept_page, MSHV_HV_PAGE_SIZE));
 	ASSERT_EQ(0, mlock(register_page, MSHV_HV_PAGE_SIZE));
@@ -7740,130 +7932,17 @@ TEST_F(mshv, vp_mapping_survives_fd_close)
 	EXPECT_EQ(0, munmap(intercept_page, MSHV_HV_PAGE_SIZE));
 }
 
-TEST_F(mshv, partition_vp_lifecycle)
+TEST_F(mshv_vp, vp_state_faults)
 {
-	struct mshv_create_vp create_vp = {};
-	struct mshv_get_set_vp_state state = {};
-	long page_size;
-	void *intercept_page;
-	void *register_page;
-	void *state_page;
-	void *mapping;
-	int partition_fd;
-	int vp_fd;
-
-	partition_fd = create_partition(self->fd,
-					1ULL << MSHV_PT_BIT_LAPIC);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("MSHV_CREATE_PARTITION failed: %s", strerror(errno));
-	expect_cloexec(_metadata, partition_fd);
-
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL))
-		TH_LOG("MSHV_INITIALIZE_PARTITION failed: %s", strerror(errno));
-	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INITIALIZE_PARTITION, NULL));
-
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
-	ASSERT_GE(vp_fd, 0)
-		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
-	expect_cloexec(_metadata, vp_fd);
-
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_VP,
-			   &create_vp, EEXIST);
-	create_vp.vp_index = UINT32_MAX;
-	expect_ioctl_errno(_metadata, partition_fd, MSHV_CREATE_VP,
-			   &create_vp, EINVAL);
-
-	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, NULL,
-			   EFAULT);
-	expect_ioctl_errno(_metadata, vp_fd, MSHV_SET_VP_STATE, NULL,
-			   EFAULT);
-	state.type = MSHV_VP_STATE_COUNT;
-	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
-			   EINVAL);
-
-	page_size = sysconf(_SC_PAGESIZE);
-	ASSERT_GT(page_size, 0);
-
-	errno = 0;
-	mapping = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED, vp_fd,
-		       MSHV_VP_MMAP_OFFSET_COUNT * page_size);
-	EXPECT_EQ(MAP_FAILED, mapping);
-	EXPECT_EQ(EINVAL, errno);
-
-	errno = 0;
-	mapping = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED, vp_fd,
-		       MSHV_VP_MMAP_OFFSET_GHCB * page_size);
-	EXPECT_EQ(MAP_FAILED, mapping);
-	EXPECT_EQ(ENODEV, errno);
-
-	intercept_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED,
-			      vp_fd,
-			      MSHV_VP_MMAP_OFFSET_INTERCEPT_MESSAGE * page_size);
-	ASSERT_NE(MAP_FAILED, intercept_page);
-	ASSERT_EQ(0, mlock(intercept_page, MSHV_HV_PAGE_SIZE));
-	EXPECT_EQ(0, munlock(intercept_page, MSHV_HV_PAGE_SIZE));
-	EXPECT_EQ(0, munmap(intercept_page, MSHV_HV_PAGE_SIZE));
-
-	register_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ, MAP_SHARED,
-			     vp_fd,
-			     MSHV_VP_MMAP_OFFSET_REGISTERS * page_size);
-	ASSERT_NE(MAP_FAILED, register_page);
-	ASSERT_EQ(0, mlock(register_page, MSHV_HV_PAGE_SIZE));
-	EXPECT_EQ(0, munlock(register_page, MSHV_HV_PAGE_SIZE));
-	EXPECT_EQ(0, munmap(register_page, MSHV_HV_PAGE_SIZE));
-
-	ASSERT_EQ(0, close(partition_fd));
-	partition_fd = -1;
-
-	state_page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ | PROT_WRITE,
-			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	ASSERT_NE(MAP_FAILED, state_page);
-
-	state = (struct mshv_get_set_vp_state) {
-		.type = MSHV_VP_STATE_LAPIC,
-		.buf_sz = MSHV_HV_PAGE_SIZE - 1,
-		.buf_ptr = (uintptr_t)state_page,
-	};
-	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
-			   EINVAL);
-	state.buf_sz = MSHV_HV_PAGE_SIZE;
-	state.buf_ptr++;
-	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
-			   EINVAL);
-	state.buf_ptr--;
-	state.rsvd[0] = 1;
-	expect_ioctl_errno(_metadata, vp_fd, MSHV_GET_VP_STATE, &state,
-			   EINVAL);
-	state.rsvd[0] = 0;
-
-	state.buf_sz = MSHV_HV_PAGE_SIZE;
-	state.buf_ptr = (uintptr_t)state_page;
-	ASSERT_EQ(0, ioctl(vp_fd, MSHV_GET_VP_STATE, &state))
-		TH_LOG("MSHV_GET_VP_STATE failed: %s", strerror(errno));
-	EXPECT_EQ((__u32)MSHV_HV_PAGE_SIZE, state.buf_sz);
-	ASSERT_EQ(0, ioctl(vp_fd, MSHV_SET_VP_STATE, &state))
-		TH_LOG("MSHV_SET_VP_STATE failed: %s", strerror(errno));
-	EXPECT_EQ(0, munmap(state_page, MSHV_HV_PAGE_SIZE));
-
-	EXPECT_EQ(0, close(vp_fd));
-}
-
-TEST_F(mshv, vp_state_faults)
-{
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_get_set_vp_state state = {
 		.type = MSHV_VP_STATE_LAPIC,
 		.buf_sz = MSHV_HV_PAGE_SIZE,
 	};
 	struct mshv_create_vp create_vp = {};
 	void *fault_page;
-	int partition_fd;
 	int vp_fd;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd, 0)
 		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
 
@@ -7886,25 +7965,19 @@ TEST_F(mshv, vp_state_faults)
 
 	EXPECT_EQ(0, munmap(fault_page, MSHV_HV_PAGE_SIZE));
 	EXPECT_EQ(0, close(vp_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, vp_state_partial_mapping)
+TEST_F(mshv_vp, vp_state_partial_mapping)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_get_set_vp_state state = {
 		.type = MSHV_VP_STATE_LAPIC,
 		.buf_sz = 2 * MSHV_HV_PAGE_SIZE,
 	};
 	struct mshv_create_vp create_vp = {};
 	void *state_pages;
-	int partition_fd;
 	int vp_fd;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd, 0)
 		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
 
@@ -7924,25 +7997,18 @@ TEST_F(mshv, vp_state_partial_mapping)
 
 	EXPECT_EQ(0, munmap(state_pages, 2 * MSHV_HV_PAGE_SIZE));
 	EXPECT_EQ(0, close(vp_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, multiple_vps)
+TEST_F(mshv_vp, multiple_vps)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_create_vp create_vp = {};
-	int partition_fd;
 	int vp_fd[2];
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-
-	vp_fd[0] = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd[0] = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd[0], 0)
 		TH_LOG("creating VP 0 failed: %s", strerror(errno));
 	create_vp.vp_index = 1;
-	vp_fd[1] = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd[1] = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd[1], 0)
 		TH_LOG("creating VP 1 failed: %s", strerror(errno));
 
@@ -7952,12 +8018,10 @@ TEST_F(mshv, multiple_vps)
 
 	EXPECT_EQ(0, close(vp_fd[1]));
 	EXPECT_EQ(0, close(vp_fd[0]));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
-TEST_F(mshv, vp_state_types)
+TEST_F(mshv_vp, vp_state_types)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	const __u8 state_types[] = {
 		MSHV_VP_STATE_SIMP,
 		MSHV_VP_STATE_SIEFP,
@@ -7966,15 +8030,10 @@ TEST_F(mshv, vp_state_types)
 	struct mshv_get_set_vp_state state;
 	struct mshv_create_vp create_vp = {};
 	void *state_page;
-	int partition_fd;
 	int vp_fd;
 	size_t i;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd, 0)
 		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
 
@@ -8002,27 +8061,21 @@ TEST_F(mshv, vp_state_types)
 
 	EXPECT_EQ(0, munmap(state_page, MSHV_HV_PAGE_SIZE));
 	EXPECT_EQ(0, close(vp_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 
 #if defined(__x86_64__)
-TEST_F(mshv, vp_xsave_state)
+TEST_F(mshv_vp, vp_xsave_state)
 {
-	const __u64 partition_flags = 1ULL << MSHV_PT_BIT_LAPIC;
 	struct mshv_get_set_vp_state state = {
 		.type = MSHV_VP_STATE_XSAVE,
 	};
 	struct mshv_create_vp create_vp = {};
 	size_t buffer_size = MSHV_HV_PAGE_SIZE;
 	void *state_buffer;
-	int partition_fd;
 	int vp_fd;
 	int ret;
 
-	partition_fd = create_initialized_partition(self->fd, partition_flags);
-	ASSERT_GE(partition_fd, 0)
-		TH_LOG("partition initialization failed: %s", strerror(errno));
-	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	vp_fd = ioctl(self->partition_fd, MSHV_CREATE_VP, &create_vp);
 	ASSERT_GE(vp_fd, 0)
 		TH_LOG("MSHV_CREATE_VP failed: %s", strerror(errno));
 
@@ -8059,7 +8112,6 @@ TEST_F(mshv, vp_xsave_state)
 
 	EXPECT_EQ(0, munmap(state_buffer, buffer_size));
 	EXPECT_EQ(0, close(vp_fd));
-	EXPECT_EQ(0, close(partition_fd));
 }
 #endif
 
