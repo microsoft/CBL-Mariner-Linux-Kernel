@@ -114,6 +114,143 @@ TEST(cow_file_creation)
 	EXPECT_EQ(0, close(fd));
 }
 
+/*
+ * Parse allocation-profile text without a hypervisor. Duplicate allocation
+ * tags must be combined, absolute build paths normalized, and shared deposit
+ * pages distinguished from allocations with a strict lifetime.
+ */
+TEST(allocation_profile_parser)
+{
+	char text[] =
+		"allocinfo - version: 2.0\n"
+		"# <size> <calls> <tag info>\n"
+		"160 1 drivers/hv/mshv_root_main.c:10 [mshv_root] func:create\n"
+		"320 2 /build/drivers/hv/mshv_root_main.c:10 [mshv_root] func:create\t\n"
+		"4096 1 drivers/hv/hv_proc.c:46 func:hv_alloc_dep_pages\n"
+		"4096 1 drivers/hv/hv_proc.c:100 func:hv_call_deposit_pages\n"
+		"4096 1 mm/slub.c:100 func:unrelated accurate:no\n";
+	struct mshv_test_alloc_snapshot snapshot = {};
+	const struct mshv_test_alloc_site *site;
+	FILE *stream;
+	int ret;
+
+	stream = fmemopen(text, strlen(text), "r");
+	ASSERT_NE(NULL, stream);
+	ret = mshv_test_parse_allocinfo(stream, &snapshot);
+	EXPECT_EQ(0, fclose(stream));
+	ASSERT_EQ(0, ret);
+	EXPECT_EQ((size_t)3, snapshot.count);
+	site = mshv_test_find_alloc_site(&snapshot,
+			"drivers/hv/mshv_root_main.c:10 [mshv_root] func:create");
+	ASSERT_NE(NULL, site);
+	EXPECT_EQ(480LL, site->bytes);
+	EXPECT_EQ(3LL, site->calls);
+	EXPECT_FALSE(site->shared_deposit);
+	site = mshv_test_find_alloc_site(&snapshot,
+			"drivers/hv/hv_proc.c:46 func:hv_alloc_dep_pages");
+	ASSERT_NE(NULL, site);
+	EXPECT_TRUE(site->shared_deposit);
+	site = mshv_test_find_alloc_site(&snapshot,
+			"drivers/hv/hv_proc.c:100 func:hv_call_deposit_pages");
+	ASSERT_NE(NULL, site);
+	EXPECT_FALSE(site->shared_deposit);
+	mshv_test_free_allocinfo(&snapshot);
+}
+
+/*
+ * Unusable accounting must not look like a zero-allocation baseline. Reject
+ * inaccurate, malformed, overflowing, or unsupported input and discard any
+ * partially collected snapshot.
+ */
+TEST(allocation_profile_invalid_input)
+{
+	const struct {
+		const char *text;
+		int error;
+	} cases[] = {
+		{ "allocinfo - version: 3.0\n", EOPNOTSUPP },
+		{ "allocinfo - version: 2.0\n", ENODATA },
+		{ "allocinfo - version: 2.0\n"
+		  "64 nope drivers/hv/mshv_root_main.c:10 func:create\n", EPROTO },
+		{ "allocinfo - version: 2.0\n"
+		  "64+1 drivers/hv/mshv_root_main.c:10 func:create\n", EPROTO },
+		{ "allocinfo - version: 2.0\n"
+		  "-64 1 drivers/hv/mshv_root_main.c:10 func:create\n", EPROTO },
+		{ "allocinfo - version: 2.0\n"
+		  "64 -1 drivers/hv/mshv_root_main.c:10 func:create\n", EPROTO },
+		{ "allocinfo - version: 2.0\n"
+		  "64 1 drivers/hv/mshv_root_main.c:10 func:create accurate:no\n",
+		  EOPNOTSUPP },
+		{ "allocinfo - version: 2.0\n"
+		  "9223372036854775808 1 drivers/hv/mshv_root_main.c:10 func:create\n",
+		  EPROTO },
+		{ "allocinfo - version: 2.0\n"
+		  "9223372036854775807 1 drivers/hv/mshv_root_main.c:10 func:create\n"
+		  "1 1 drivers/hv/mshv_root_main.c:10 func:create\n", EPROTO },
+	};
+	struct mshv_test_alloc_snapshot snapshot = {};
+	FILE *stream;
+	size_t i;
+	int ret, error;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		stream = fmemopen((void *)cases[i].text, strlen(cases[i].text), "r");
+		ASSERT_NE(NULL, stream);
+		ret = mshv_test_parse_allocinfo(stream, &snapshot);
+		error = errno;
+		EXPECT_EQ(0, fclose(stream));
+		EXPECT_EQ(-1, ret)
+			TH_LOG("case %zu unexpectedly accepted", i);
+		EXPECT_EQ(cases[i].error, error);
+		EXPECT_EQ((size_t)0, snapshot.count);
+		EXPECT_EQ(NULL, snapshot.sites);
+		mshv_test_free_allocinfo(&snapshot);
+	}
+}
+
+/*
+ * Reclamation compares individual allocation sites, not a grand total that can
+ * hide one leak behind an unrelated free. Shared deposit-pool growth alone
+ * must not fail the comparison, but new or missing nonzero sites must.
+ */
+TEST(allocation_profile_comparison)
+{
+	struct mshv_test_alloc_site old_sites[] = {
+		{ .tag = "partition", .bytes = 64, .calls = 1 },
+		{ .tag = "vp", .bytes = 64, .calls = 1 },
+		{ .tag = "deposit", .shared_deposit = true },
+	};
+	struct mshv_test_alloc_site new_sites[] = {
+		{ .tag = "vp", .bytes = 64, .calls = 1 },
+		{ .tag = "partition", .bytes = 64, .calls = 1 },
+		{ .tag = "deposit", .bytes = 4096, .calls = 1, .shared_deposit = true },
+		{ .tag = "new" },
+	};
+	struct mshv_test_alloc_snapshot before = {
+		.sites = old_sites, .count = ARRAY_SIZE(old_sites),
+	};
+	struct mshv_test_alloc_snapshot after = {
+		.sites = new_sites, .count = ARRAY_SIZE(new_sites),
+	};
+
+	EXPECT_TRUE(mshv_test_allocations_match(&before, &after));
+	new_sites[0].bytes++;
+	new_sites[1].bytes--;
+	EXPECT_FALSE(mshv_test_allocations_match(&before, &after));
+	new_sites[0].bytes--;
+	new_sites[1].bytes++;
+	new_sites[0].calls++;
+	EXPECT_FALSE(mshv_test_allocations_match(&before, &after));
+	new_sites[0].calls--;
+	new_sites[3].bytes = 1;
+	new_sites[3].calls = 1;
+	EXPECT_FALSE(mshv_test_allocations_match(&before, &after));
+	new_sites[3].bytes = 0;
+	new_sites[3].calls = 0;
+	after.count = 1;
+	EXPECT_FALSE(mshv_test_allocations_match(&before, &after));
+}
+
 FIXTURE(mshv_guest_memfd)
 {
 	int fd;
@@ -818,11 +955,398 @@ TEST_F(mshv_partition, partition_vp_lifecycle)
 	EXPECT_EQ(0, close(vp_fd));
 }
 
+FIXTURE(mshv_reclamation)
+{
+	int fd;
+};
+
+FIXTURE_SETUP(mshv_reclamation)
+{
+	const char *enabled = getenv("MSHV_RUN_RECLAMATION");
+
+	self->fd = -1;
+	if (!enabled || strcmp(enabled, "1"))
+		SKIP(return, "Slow test disabled; set MSHV_RUN_RECLAMATION=1 to enable");
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+}
+
+FIXTURE_TEARDOWN(mshv_reclamation)
+{
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
+#define MSHV_RECLAIM_PARTITIONS	8
+#define MSHV_RECLAIM_VPS		8
+#define MSHV_RECLAIM_BATCHES	100
+#define MSHV_RECLAIM_WARMUP	3
+#define MSHV_RECLAIM_WAIT_MS	60000
+
+struct mshv_reclaim_partition {
+	int fd;
+	struct {
+		int fd;
+		void *pages[2];
+	} vps[MSHV_RECLAIM_VPS];
+};
+
+struct mshv_reclaim_hv_stats {
+	unsigned long long partitions;
+	unsigned long long vps;
+};
+
+static int reclaim_read_hv_stats(struct mshv_reclaim_hv_stats *stats)
+{
+	bool partitions = false, vps = false;
+	char line[256];
+	FILE *stream;
+	int error = 0;
+
+	stream = fopen("/sys/kernel/debug/mshv/stats", "re");
+	if (!stream)
+		return -1;
+	while (fgets(line, sizeof(line), stream)) {
+		if (sscanf(line, "HvPartitions : %llu", &stats->partitions) == 1)
+			partitions = true;
+		if (sscanf(line, "HvVirtualProcessors : %llu", &stats->vps) == 1)
+			vps = true;
+	}
+	if (ferror(stream))
+		error = EIO;
+	else if (!partitions || !vps)
+		error = ENODATA;
+	if (fclose(stream) && !error)
+		error = errno;
+	if (error)
+		errno = error;
+	return error ? -1 : 0;
+}
+
+static long long reclaim_function_calls(const struct mshv_test_alloc_snapshot *snapshot,
+				       const char *function)
+{
+	long long calls = 0;
+	bool found = false;
+	const char *name;
+	size_t i;
+
+	for (i = 0; i < snapshot->count; i++) {
+		name = strstr(snapshot->sites[i].tag, " func:");
+		if (name && !strcmp(name + 6, function)) {
+			calls += snapshot->sites[i].calls;
+			found = true;
+		}
+	}
+	return found ? calls : -1;
+}
+
+static void reclaim_log_allocations(struct __test_metadata *_metadata,
+				   const struct mshv_test_alloc_snapshot *before,
+				   const struct mshv_test_alloc_snapshot *after,
+				   int batch, bool shared_only)
+{
+	const struct mshv_test_alloc_site *old, *site;
+	long long bytes, calls;
+	size_t i;
+
+	for (i = 0; i < after->count; i++) {
+		site = &after->sites[i];
+		if (shared_only && !site->shared_deposit)
+			continue;
+		old = mshv_test_find_alloc_site(before, site->tag);
+		bytes = site->bytes - (old ? old->bytes : 0);
+		calls = site->calls - (old ? old->calls : 0);
+		if (bytes || calls)
+			TH_LOG("batch %d: %s: %+lld bytes, %+lld allocations%s",
+			       batch, site->tag, bytes, calls,
+			       site->shared_deposit ? " (shared deposit pool; diagnostic)" : "");
+	}
+	if (shared_only)
+		return;
+	for (i = 0; i < before->count; i++) {
+		site = &before->sites[i];
+		if ((site->bytes || site->calls) &&
+		    !mshv_test_find_alloc_site(after, site->tag))
+			TH_LOG("batch %d: allocation site disappeared: %s",
+			       batch, site->tag);
+	}
+}
+
+static int reclaim_wait(struct __test_metadata *_metadata,
+			const struct mshv_test_alloc_snapshot *before,
+			struct mshv_test_alloc_snapshot *current,
+			const struct mshv_reclaim_hv_stats *baseline,
+			int batch, bool live)
+{
+	const char *partition_func = "mshv_ioctl_create_partition";
+	const char *vp_func = "mshv_partition_ioctl_create_vp";
+	const char *phase = live ? "live accounting" :
+				  before ? "reclamation" : "initial idle baseline";
+	struct mshv_reclaim_hv_stats expected = *baseline, stats = {};
+	long long partitions, vps;
+	int64_t start, now, last_log;
+	bool match;
+
+	if (live) {
+		expected.partitions += MSHV_RECLAIM_PARTITIONS;
+		expected.vps += MSHV_RECLAIM_PARTITIONS * MSHV_RECLAIM_VPS;
+	}
+	start = mshv_test_now_ms();
+	if (start < 0)
+		return -1;
+	last_log = start;
+	for (;;) {
+		if (mshv_test_read_allocinfo(current) ||
+		    reclaim_read_hv_stats(&stats))
+			return -1;
+		partitions = reclaim_function_calls(current, partition_func);
+		vps = reclaim_function_calls(current, vp_func);
+		if (live)
+			match = partitions >= reclaim_function_calls(before, partition_func) +
+					      MSHV_RECLAIM_PARTITIONS &&
+				vps >= reclaim_function_calls(before, vp_func) +
+				       MSHV_RECLAIM_PARTITIONS * MSHV_RECLAIM_VPS;
+		else if (before)
+			match = mshv_test_allocations_match(before, current);
+		else
+			match = !partitions && !vps;
+		if (match && stats.partitions == expected.partitions &&
+		    stats.vps == expected.vps)
+			return 0;
+		now = mshv_test_now_ms();
+		if (now < 0)
+			return -1;
+		if (now - start >= MSHV_RECLAIM_WAIT_MS)
+			break;
+		if (now - last_log >= 5000) {
+			TH_LOG("batch %d: waiting for %s (%lld/%d ms)",
+			       batch, phase, (long long)(now - start), MSHV_RECLAIM_WAIT_MS);
+			TH_LOG("HvPartitions=%llu/%llu, HvVirtualProcessors=%llu/%llu",
+			       stats.partitions, expected.partitions, stats.vps, expected.vps);
+			last_log = now;
+		}
+		usleep(100000);
+	}
+	TH_LOG("batch %d: %s timeout: HvPartitions=%llu/%llu, HvVirtualProcessors=%llu/%llu",
+	       batch, live ? "live accounting" : "reclamation",
+	       stats.partitions, expected.partitions, stats.vps, expected.vps);
+	TH_LOG("Outstanding allocations: partitions=%lld, VPs=%lld", partitions, vps);
+	if (before)
+		reclaim_log_allocations(_metadata, before, current, batch, false);
+	errno = ETIMEDOUT;
+	return -1;
+}
+
+static int reclaim_close_batch(struct __test_metadata *_metadata,
+			       struct mshv_reclaim_partition *partitions,
+			       bool partition_first)
+{
+	int i, j, k, error = 0;
+
+	for (i = 0; i < MSHV_RECLAIM_PARTITIONS; i++) {
+		if (partition_first && partitions[i].fd >= 0) {
+			if (close(partitions[i].fd)) {
+				error = errno;
+				TH_LOG("closing partition %d: %s", i, strerror(error));
+			}
+			partitions[i].fd = -1;
+		}
+		for (j = 0; j < MSHV_RECLAIM_VPS; j++) {
+			for (k = 0; k < 2; k++) {
+				if (partitions[i].vps[j].pages[k] == MAP_FAILED)
+					continue;
+				if (munmap(partitions[i].vps[j].pages[k],
+					   MSHV_HV_PAGE_SIZE)) {
+					error = errno;
+					TH_LOG("unmapping partition %d VP%d page %d: %s",
+					       i, j, k, strerror(error));
+				}
+			}
+			if (partitions[i].vps[j].fd >= 0 &&
+			    close(partitions[i].vps[j].fd)) {
+				error = errno;
+				TH_LOG("closing partition %d VP%d: %s", i, j,
+				       strerror(error));
+			}
+		}
+		if (partitions[i].fd >= 0 && close(partitions[i].fd)) {
+			error = errno;
+			TH_LOG("closing partition %d: %s", i, strerror(error));
+		}
+	}
+	if (error)
+		errno = error;
+	return error ? -1 : 0;
+}
+
+static int reclaim_run_batch(struct __test_metadata *_metadata, int fd,
+			     const struct mshv_test_alloc_snapshot *before,
+			     struct mshv_test_alloc_snapshot *current,
+			     const struct mshv_reclaim_hv_stats *baseline,
+			     int batch)
+{
+	const unsigned int offsets[] = {
+		MSHV_VP_MMAP_OFFSET_REGISTERS,
+		MSHV_VP_MMAP_OFFSET_INTERCEPT_MESSAGE,
+	};
+	struct mshv_reclaim_partition partitions[MSHV_RECLAIM_PARTITIONS];
+	const char *step = "creating partition";
+	struct mshv_create_vp create_vp = {};
+	int i, j = -1, k, error = 0;
+	void *page;
+
+	for (i = 0; i < MSHV_RECLAIM_PARTITIONS; i++) {
+		partitions[i].fd = -1;
+		for (j = 0; j < MSHV_RECLAIM_VPS; j++) {
+			partitions[i].vps[j].fd = -1;
+			for (k = 0; k < 2; k++)
+				partitions[i].vps[j].pages[k] = MAP_FAILED;
+		}
+	}
+	for (i = 0; i < MSHV_RECLAIM_PARTITIONS; i++) {
+		j = -1;
+		step = "creating initialized partition";
+		partitions[i].fd = create_initialized_partition(fd,
+							1ULL << MSHV_PT_BIT_LAPIC);
+		if (partitions[i].fd < 0)
+			goto fail;
+		for (j = 0; j < MSHV_RECLAIM_VPS; j++) {
+			step = "creating VP";
+			create_vp.vp_index = j;
+			partitions[i].vps[j].fd = ioctl(partitions[i].fd,
+						      MSHV_CREATE_VP, &create_vp);
+			if (partitions[i].vps[j].fd < 0)
+				goto fail;
+			for (k = 0; k < 2; k++) {
+				step = k ? "mapping intercept page" : "mapping register page";
+				page = mmap(NULL, MSHV_HV_PAGE_SIZE, PROT_READ,
+					    MAP_SHARED, partitions[i].vps[j].fd,
+					    offsets[k] * MSHV_HV_PAGE_SIZE);
+				partitions[i].vps[j].pages[k] = page;
+				if (page == MAP_FAILED)
+					goto fail;
+				/* Fault in the read-only mapping without changing VP state. */
+				(void)__atomic_load_n((unsigned char *)page, __ATOMIC_RELAXED);
+			}
+		}
+	}
+	TH_LOG("batch %d: resources created; checking live accounting", batch);
+	if (reclaim_wait(_metadata, before, current, baseline, batch, true))
+		error = errno;
+	goto cleanup;
+
+fail:
+	error = errno;
+	TH_LOG("batch %d: %s, partition %d VP%d: %s",
+	       batch, step, i, j, strerror(error));
+cleanup:
+	TH_LOG("batch %d: closing resources (%s)", batch,
+	       batch & 1 ? "partition fd first" : "VPs first");
+	if (reclaim_close_batch(_metadata, partitions, batch & 1) && !error)
+		error = errno;
+	if (!error) {
+		TH_LOG("batch %d: resources closed; waiting for reclamation", batch);
+		if (reclaim_wait(_metadata, before, current, baseline, batch, false))
+			error = errno;
+	}
+	if (error) {
+		errno = error;
+		return -1;
+	}
+	reclaim_log_allocations(_metadata, before, current, batch, true);
+	return 0;
+}
+
+/*
+ * Opt in with MSHV_RUN_RECLAMATION=1; this slow test is skipped by default.
+ * On an otherwise idle hypervisor with accurate allocation profiling enabled,
+ * repeatedly create eight initialized partitions with eight mapped VPs each.
+ * Both close orders must reclaim per-site driver allocations and restore HV
+ * object counts, allowing bounded waits for RCU frees and stats refreshes.
+ * Shared deposit-pool growth is reported, not classified as a driver leak.
+ */
+TEST_F_TIMEOUT(mshv_reclamation, partition_vp_memory_reclamation, 1800)
+{
+	struct mshv_test_alloc_snapshot before = {}, current = {};
+	struct mshv_reclaim_hv_stats baseline = {};
+	int ret, error, batch;
+
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return, "Allocation reclamation test requires 4 KiB host pages");
+	ret = mshv_test_read_allocinfo(&before);
+	error = errno;
+	if (ret && (error == ENOENT || error == EACCES || error == EPERM ||
+		    error == EOPNOTSUPP || error == ENODATA))
+		SKIP(return, "Enabled, accurate MSHV allocation profiling is unavailable: %s",
+		     strerror(error));
+	ASSERT_EQ(0, ret)
+		TH_LOG("reading allocation baseline: %s", strerror(error));
+	ret = reclaim_read_hv_stats(&baseline);
+	error = errno;
+	if (ret && (error == ENOENT || error == EACCES || error == ENODATA)) {
+		mshv_test_free_allocinfo(&before);
+		SKIP(return, "MSHV hypervisor statistics are unavailable: %s",
+		     strerror(error));
+	}
+	EXPECT_EQ(0, ret)
+		TH_LOG("reading hypervisor baseline: %s", strerror(error));
+	if (ret)
+		goto out;
+	if (baseline.partitions != 1) {
+		mshv_test_free_allocinfo(&before);
+		SKIP(return, "Requires no child partitions or concurrent VM activity");
+	}
+	if (reclaim_function_calls(&before, "mshv_ioctl_create_partition") < 0 ||
+	    reclaim_function_calls(&before, "mshv_partition_ioctl_create_vp") < 0) {
+		mshv_test_free_allocinfo(&before);
+		SKIP(return, "Partition/VP allocation sites are not exposed by this kernel");
+	}
+	TH_LOG("Starting %d warmup + %d measured batches of %d partitions x %d VPs",
+	       MSHV_RECLAIM_WARMUP, MSHV_RECLAIM_BATCHES,
+	       MSHV_RECLAIM_PARTITIONS, MSHV_RECLAIM_VPS);
+	TH_LOG("Waiting for initial idle baseline (up to %d ms)", MSHV_RECLAIM_WAIT_MS);
+	/* Do not baseline objects still awaiting RCU reclamation from earlier tests. */
+	ret = reclaim_wait(_metadata, NULL, &before, &baseline, 0, false);
+	EXPECT_EQ(0, ret)
+		TH_LOG("waiting for initial idle baseline: %s", strerror(errno));
+	if (ret)
+		goto out;
+	TH_LOG("Baseline ready: HvPartitions=%llu, HvVirtualProcessors=%llu",
+	       baseline.partitions, baseline.vps);
+	for (batch = 1; batch <= MSHV_RECLAIM_WARMUP + MSHV_RECLAIM_BATCHES; batch++) {
+		TH_LOG("batch %d/%d (%s): creating %d partitions x %d VPs",
+		       batch, MSHV_RECLAIM_WARMUP + MSHV_RECLAIM_BATCHES,
+		       batch <= MSHV_RECLAIM_WARMUP ? "warmup" : "measured",
+		       MSHV_RECLAIM_PARTITIONS, MSHV_RECLAIM_VPS);
+		ret = reclaim_run_batch(_metadata, self->fd, &before, &current,
+					&baseline, batch);
+		EXPECT_EQ(0, ret)
+			TH_LOG("batch %d failed: %s", batch, strerror(errno));
+		if (ret)
+			goto out;
+		TH_LOG("batch %d complete: driver allocations and HV counts restored", batch);
+		if (batch == MSHV_RECLAIM_WARMUP) {
+			mshv_test_free_allocinfo(&before);
+			before = current;
+			memset(&current, 0, sizeof(current));
+			TH_LOG("Warmup complete; starting measured batches");
+		}
+	}
+	TH_LOG("Reclaimed %d batches of %d partitions x %d VPs, plus %d warmups",
+	       MSHV_RECLAIM_BATCHES, MSHV_RECLAIM_PARTITIONS, MSHV_RECLAIM_VPS,
+	       MSHV_RECLAIM_WARMUP);
+	TH_LOG("Shared deposit-pool changes are diagnostic only, not a memory-leak verdict");
+out:
+	mshv_test_free_allocinfo(&current);
+	mshv_test_free_allocinfo(&before);
+}
+
 static const struct mshv_device_attr mshv_device_file_add = {
 	.group = MSHV_DEV_VFIO_FILE,
 	.attr = MSHV_DEV_VFIO_FILE_ADD,
 };
-
 FIXTURE(mshv_device)
 {
 	int fd;

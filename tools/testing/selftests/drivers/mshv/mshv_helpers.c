@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <stdlib.h>
@@ -11,6 +13,174 @@
 #include <unistd.h>
 
 #include "mshv_helpers.h"
+
+void mshv_test_free_allocinfo(struct mshv_test_alloc_snapshot *snapshot)
+{
+	size_t i;
+
+	for (i = 0; i < snapshot->count; i++)
+		free(snapshot->sites[i].tag);
+	free(snapshot->sites);
+	memset(snapshot, 0, sizeof(*snapshot));
+}
+
+const struct mshv_test_alloc_site *
+mshv_test_find_alloc_site(const struct mshv_test_alloc_snapshot *snapshot,
+			 const char *tag)
+{
+	size_t i;
+
+	for (i = 0; i < snapshot->count; i++)
+		if (!strcmp(snapshot->sites[i].tag, tag))
+			return &snapshot->sites[i];
+	return NULL;
+}
+
+int mshv_test_parse_allocinfo(FILE *stream,
+			    struct mshv_test_alloc_snapshot *snapshot)
+{
+	struct mshv_test_alloc_site *sites, *site;
+	char *line = NULL, *tag, *end, *next;
+	long long bytes, calls;
+	size_t capacity = 0, i;
+	int error = EPROTO;
+
+	mshv_test_free_allocinfo(snapshot);
+	if (getline(&line, &capacity, stream) < 0)
+		goto fail;
+	if (strcmp(line, "allocinfo - version: 2.0\n")) {
+		error = EOPNOTSUPP;
+		goto fail;
+	}
+
+	while (getline(&line, &capacity, stream) >= 0) {
+		if (line[0] == '#')
+			continue;
+		tag = strstr(line, "drivers/hv/mshv");
+		if (!tag)
+			tag = strstr(line, "drivers/hv/hv_proc.c:");
+		if (!tag)
+			continue;
+		errno = 0;
+		bytes = strtoll(line, &end, 10);
+		calls = strtoll(end, &next, 10);
+		if (errno || end == line || !isspace((unsigned char)*end) || next == end ||
+		    bytes < 0 || calls < 0 || next >= tag)
+			goto fail;
+		while (isspace((unsigned char)*next))
+			next++;
+		/* Allow an absolute build path, but not a malformed numeric field. */
+		if (next != tag && *next != '/')
+			goto fail;
+		if (strstr(tag, " accurate:no")) {
+			error = EOPNOTSUPP;
+			goto fail;
+		}
+		end = tag + strlen(tag);
+		while (end > tag && isspace((unsigned char)end[-1]))
+			*--end = '\0';
+		if (!strstr(tag, ".c:") || !strstr(tag, " func:"))
+			goto fail;
+		for (i = 0; i < snapshot->count; i++)
+			if (!strcmp(snapshot->sites[i].tag, tag))
+				break;
+		if (i == snapshot->count) {
+			sites = realloc(snapshot->sites,
+					(i + 1) * sizeof(*sites));
+			if (!sites) {
+				error = ENOMEM;
+				goto fail;
+			}
+			snapshot->sites = sites;
+			site = &sites[i];
+			memset(site, 0, sizeof(*site));
+			site->tag = strdup(tag);
+			if (!site->tag) {
+				error = ENOMEM;
+				goto fail;
+			}
+			site->shared_deposit =
+				strstr(tag, "drivers/hv/hv_proc.c:") &&
+				!strcmp(strstr(tag, " func:") + 6,
+					"hv_alloc_dep_pages");
+			snapshot->count++;
+		}
+		site = &snapshot->sites[i];
+		if (bytes > LLONG_MAX - site->bytes ||
+		    calls > LLONG_MAX - site->calls)
+			goto fail;
+		site->bytes += bytes;
+		site->calls += calls;
+	}
+	if (ferror(stream)) {
+		error = EIO;
+		goto fail;
+	}
+	free(line);
+	if (snapshot->count)
+		return 0;
+	errno = ENODATA;
+	return -1;
+
+fail:
+	if (ferror(stream))
+		error = EIO;
+	free(line);
+	mshv_test_free_allocinfo(snapshot);
+	errno = error;
+	return -1;
+}
+
+int mshv_test_read_allocinfo(struct mshv_test_alloc_snapshot *snapshot)
+{
+	FILE *stream;
+	int ret, error, enabled;
+
+	stream = fopen("/proc/sys/vm/mem_profiling", "re");
+	if (!stream)
+		return -1;
+	ret = fscanf(stream, "%d", &enabled);
+	error = ferror(stream) ? EIO : EPROTO;
+	if (fclose(stream))
+		return -1;
+	if (ret != 1 || enabled != 1) {
+		errno = ret == 1 ? EOPNOTSUPP : error;
+		return -1;
+	}
+	stream = fopen("/proc/allocinfo", "re");
+	if (!stream)
+		return -1;
+	ret = mshv_test_parse_allocinfo(stream, snapshot);
+	error = errno;
+	if (fclose(stream) && !ret)
+		return -1;
+	errno = error;
+	return ret;
+}
+
+bool mshv_test_allocations_match(const struct mshv_test_alloc_snapshot *before,
+				const struct mshv_test_alloc_snapshot *after)
+{
+	const struct mshv_test_alloc_site *old, *site;
+	size_t i;
+
+	for (i = 0; i < after->count; i++) {
+		site = &after->sites[i];
+		if (site->shared_deposit)
+			continue;
+		old = mshv_test_find_alloc_site(before, site->tag);
+		if (site->bytes != (old ? old->bytes : 0) ||
+		    site->calls != (old ? old->calls : 0))
+			return false;
+	}
+	for (i = 0; i < before->count; i++) {
+		site = &before->sites[i];
+		if (!site->shared_deposit && (site->bytes || site->calls) &&
+		    !mshv_test_find_alloc_site(after, site->tag))
+			return false;
+	}
+	return true;
+}
 
 int mshv_test_wait_readable(int fd, int timeout_ms, short *revents)
 {
@@ -317,6 +487,7 @@ int mshv_test_vm_destroy(struct mshv_test_vm *vm)
 		errno = error;
 	return error ? -1 : 0;
 }
+#endif
 
 /*
  * Return the current time in milliseconds since an unspecified starting point.
@@ -329,4 +500,3 @@ int64_t mshv_test_now_ms(void)
 		return -1;
 	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
-#endif

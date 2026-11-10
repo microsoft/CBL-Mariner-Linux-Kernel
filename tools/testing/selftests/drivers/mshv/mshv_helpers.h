@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "guest.h"
 
@@ -48,6 +49,31 @@ int create_cow_file(void);
 
 /* Return poll's readiness count or -1; retry EINTR within the original timeout. */
 int mshv_test_wait_readable(int fd, int timeout_ms, short *revents);
+int64_t mshv_test_now_ms(void);
+
+struct mshv_test_alloc_site {
+	char *tag;
+	long long bytes;
+	long long calls;
+	bool shared_deposit;
+};
+
+struct mshv_test_alloc_snapshot {
+	struct mshv_test_alloc_site *sites;
+	size_t count;
+};
+
+/* Snapshots must initially be zeroed; reads replace their previous contents. */
+int mshv_test_parse_allocinfo(FILE *stream,
+			    struct mshv_test_alloc_snapshot *snapshot);
+int mshv_test_read_allocinfo(struct mshv_test_alloc_snapshot *snapshot);
+void mshv_test_free_allocinfo(struct mshv_test_alloc_snapshot *snapshot);
+const struct mshv_test_alloc_site *
+mshv_test_find_alloc_site(const struct mshv_test_alloc_snapshot *snapshot,
+			 const char *tag);
+/* Shared Hyper-V deposit pools are diagnostic only, not a reclamation oracle. */
+bool mshv_test_allocations_match(const struct mshv_test_alloc_snapshot *before,
+				const struct mshv_test_alloc_snapshot *after);
 
 #if defined(MSHV_CREATE_GUEST_MEMFD) && defined(MSHV_SET_GUEST_MEMFD_REGION)
 int create_guest_memfd(int partition_fd, __u64 size, __u64 flags);
@@ -104,7 +130,6 @@ int mshv_test_vm_install_exception_intercept(struct mshv_test_vm *vm,
 int mshv_test_vm_set_msr_action(struct mshv_test_vm *vm, __u32 action,
 				__u16 *status);
 int mshv_test_vm_destroy(struct mshv_test_vm *vm);
-int64_t mshv_test_now_ms(void);
 #endif
 
 #endif
