@@ -1811,6 +1811,7 @@ mshv_map_user_memory(struct mshv_partition *partition,
 	struct mshv_mem_region *region;
 	struct vm_area_struct *vma;
 	bool is_mmio;
+	size_t vma_sz;
 	long ret;
 
 	if (mem->flags & BIT(MSHV_SET_MEM_BIT_UNMAP) ||
@@ -1820,18 +1821,17 @@ mshv_map_user_memory(struct mshv_partition *partition,
 	mmap_read_lock(current->mm);
 	vma = vma_lookup(current->mm, mem->userspace_addr);
 	is_mmio = vma ? !!(vma->vm_flags & (VM_IO | VM_PFNMAP)) : 0;
+	if (vma && is_mmio)
+		vma_sz = vma->vm_end - mem->userspace_addr;
 	mmap_read_unlock(current->mm);
 
 	if (!vma)
 		return -EINVAL;
 
-	if (is_mmio) {
-		size_t vma_sz = vma->vm_end - vma->vm_start;
-
+	if (is_mmio)
 		/* Upon mmio intercept, entire region is mapped */
 		if (mem->size > vma_sz)
 			return -EPERM;
-	}
 
 	ret = mshv_partition_create_region(partition, mem, &region,
 					   is_mmio);
