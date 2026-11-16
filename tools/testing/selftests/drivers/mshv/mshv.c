@@ -6929,6 +6929,38 @@ TEST_F(mshv_ioeventfd_config, ioeventfd_zero_length_collision)
 	EXPECT_EQ(0, close(other_event_fd));
 }
 
+/*
+ * A zero-length IOEVENTFD matches every access size, so data matching cannot
+ * apply to it, as in KVM. On an initialized partition, assigning one with
+ * DATAMATCH fails with EINVAL and registers nothing: deassigning it fails
+ * with ENOENT, and a sized data-match IOEVENTFD at the same address can still
+ * be assigned and deassigned.
+ */
+TEST_F(mshv_ioeventfd_config, ioeventfd_zero_length_datamatch_rejected)
+{
+	struct mshv_user_ioeventfd ioeventfd = {
+		.datamatch = 1,
+		.addr = 0xb000,
+		.len = 0,
+		.flags = 1U << MSHV_IOEVENTFD_BIT_DATAMATCH,
+	};
+
+	ioeventfd.fd = self->event_fd;
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
+			   &ioeventfd, EINVAL);
+
+	ioeventfd.flags |= 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
+	expect_ioctl_errno(_metadata, self->partition_fd, MSHV_IOEVENTFD,
+			   &ioeventfd, ENOENT);
+
+	ioeventfd.len = 4;
+	ioeventfd.flags &= ~(1U << MSHV_IOEVENTFD_BIT_DEASSIGN);
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd))
+		TH_LOG("assigning sized IOEVENTFD failed: %s", strerror(errno));
+	ioeventfd.flags |= 1U << MSHV_IOEVENTFD_BIT_DEASSIGN;
+	ASSERT_EQ(0, ioctl(self->partition_fd, MSHV_IOEVENTFD, &ioeventfd));
+}
+
 TEST_F(mshv_ioeventfd_config, ioeventfd_collisions)
 {
 	struct mshv_user_ioeventfd ioeventfd = {
