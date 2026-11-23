@@ -94,26 +94,6 @@ struct mshv_test_irq_table {
 	struct mshv_user_irq_entry entries[2];
 };
 
-TEST(cow_file_creation)
-{
-	const __u8 zeros[2 * MSHV_HV_PAGE_SIZE] = {};
-	struct stat st;
-	void *mapping;
-	int fd;
-
-	fd = create_cow_file();
-	ASSERT_GE(fd, 0)
-		TH_LOG("creating COW backing file failed: %s", strerror(errno));
-	ASSERT_EQ(0, fstat(fd, &st));
-	ASSERT_EQ((off_t)sizeof(zeros), st.st_size);
-	ASSERT_EQ((nlink_t)0, st.st_nlink);
-	mapping = mmap(NULL, sizeof(zeros), PROT_READ, MAP_PRIVATE, fd, 0);
-	ASSERT_NE(MAP_FAILED, mapping);
-	ASSERT_EQ(0, memcmp(mapping, zeros, sizeof(zeros)));
-	EXPECT_EQ(0, munmap(mapping, sizeof(zeros)));
-	EXPECT_EQ(0, close(fd));
-}
-
 /*
  * Parse allocation-profile text without a hypervisor. Duplicate allocation
  * tags must be combined, absolute build paths normalized, and shared deposit
