@@ -5,10 +5,12 @@
 #include <limits.h>
 #include <poll.h>
 #include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -285,6 +287,84 @@ fail:
 	close(fd);
 	errno = saved_errno;
 	return -1;
+}
+
+#define MSHV_TEST_TRACEFS "/sys/kernel/tracing"
+#define MSHV_TEST_GPA_EVENT "events/mshv/mshv_handle_gpa_intercept/enable"
+
+static int mshv_test_trace_write(const struct mshv_test_gpa_trace *trace,
+				 const char *file, const char *value,
+				 int flags)
+{
+	char path[160];
+	ssize_t len = strlen(value);
+	int fd, saved_errno;
+
+	snprintf(path, sizeof(path), "%s/%s", trace->dir, file);
+	fd = open(path, O_WRONLY | O_CLOEXEC | flags);
+	if (fd < 0)
+		return -1;
+	if (write(fd, value, len) != len) {
+		saved_errno = errno;
+		close(fd);
+		errno = saved_errno ? saved_errno : EIO;
+		return -1;
+	}
+	return close(fd);
+}
+
+int mshv_test_gpa_trace_create(struct mshv_test_gpa_trace *trace)
+{
+	int saved_errno;
+
+	snprintf(trace->dir, sizeof(trace->dir),
+		 MSHV_TEST_TRACEFS "/instances/mshv-test-%d", getpid());
+	if (mkdir(trace->dir, 0700)) {
+		trace->dir[0] = '\0';
+		return -1;
+	}
+	if (!mshv_test_trace_write(trace, MSHV_TEST_GPA_EVENT, "1", 0))
+		return 0;
+
+	saved_errno = errno;
+	mshv_test_gpa_trace_destroy(trace);
+	errno = saved_errno;
+	return -1;
+}
+
+void mshv_test_gpa_trace_destroy(struct mshv_test_gpa_trace *trace)
+{
+	if (!trace->dir[0])
+		return;
+	mshv_test_trace_write(trace, MSHV_TEST_GPA_EVENT, "0", 0);
+	rmdir(trace->dir);
+	trace->dir[0] = '\0';
+}
+
+int mshv_test_gpa_trace_clear(const struct mshv_test_gpa_trace *trace)
+{
+	return mshv_test_trace_write(trace, "trace", "", O_TRUNC);
+}
+
+int mshv_test_gpa_trace_count(const struct mshv_test_gpa_trace *trace,
+			      __u64 gfn, char access)
+{
+	char path[160], needle[64], line[512];
+	int count = 0;
+	FILE *file;
+
+	snprintf(path, sizeof(path), "%s/trace", trace->dir);
+	/* The trailing space keeps gfn=0x2 from matching gfn=0x20. */
+	snprintf(needle, sizeof(needle), "gfn=0x%llx access_type=%c ",
+		 (unsigned long long)gfn, access);
+	file = fopen(path, "re");
+	if (!file)
+		return -1;
+	while (fgets(line, sizeof(line), file))
+		if (strstr(line, needle))
+			count++;
+	fclose(file);
+	return count;
 }
 
 #if defined(MSHV_CREATE_GUEST_MEMFD) && defined(MSHV_SET_GUEST_MEMFD_REGION)

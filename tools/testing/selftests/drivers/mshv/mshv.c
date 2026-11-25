@@ -5553,6 +5553,31 @@ TEST_F(mshv_memory, guest_memory_partial_invalidation)
 	EXPECT_EQ(0, close(partition_fd));
 }
 
+FIXTURE(mshv_memory_trace)
+{
+	int fd;
+	struct mshv_test_gpa_trace trace;
+};
+
+FIXTURE_SETUP(mshv_memory_trace)
+{
+	self->fd = -1;
+	self->trace.dir[0] = '\0';
+
+	if (!mshv_test_open_dev_mshv(_metadata, &self->fd, false))
+		return;
+	if (mshv_test_gpa_trace_create(&self->trace))
+		SKIP(return, "mshv_handle_gpa_intercept tracing unavailable: %s",
+		     strerror(errno));
+}
+
+FIXTURE_TEARDOWN(mshv_memory_trace)
+{
+	mshv_test_gpa_trace_destroy(&self->trace);
+	if (self->fd >= 0)
+		close(self->fd);
+}
+
 #if defined(__x86_64__)
 
 TEST_F(mshv_memory, guest_memory_file_backed_cow)
@@ -5774,6 +5799,123 @@ TEST_F(mshv_memory, guest_memory_file_backed_cow_two_mappings)
 	EXPECT_EQ(0, close(file_fd));
 	free(zeros);
 }
+
+/* Run a COW guest entry with DS based at @data_gpa. */
+static void cow_run_guest_at(struct __test_metadata *_metadata, int vp_fd,
+			     const unsigned char *entry, __u64 data_gpa)
+{
+	struct mshv_run_vp run;
+
+	ASSERT_EQ(0, mshv_test_vp_setup(vp_fd, MSHV_TEST_START_CODE(entry),
+					data_gpa));
+	cow_run_guest(_metadata, vp_fd, entry, MSHV_TEST_IO_INTERCEPT, &run);
+}
+
+/*
+ * Goal: a guest read fault on one page of a writable region must not
+ * downgrade other, already-writable pages in the same fault-in block.
+ * Preconditions: x86-64, 4 KiB host pages, movable regions, tracefs with
+ * the mshv_handle_gpa_intercept event. A 16-page anonymous region at
+ * gfn 2 lies in one fault-in block. A guest write to gfn 2 makes the
+ * region writable; gfn 3 is then dropped and read back by the guest.
+ * Postconditions: the read of gfn 3 returns zero; a second guest write
+ * to gfn 2 raises no write GPA intercept; a write to the read-faulted
+ * zero page at gfn 3 does raise one; both writes are visible to the host.
+ */
+TEST_F(mshv_memory_trace, guest_memory_read_fault_keeps_writable)
+{
+	const size_t code_size = mshv_guest_code_end - mshv_guest_code_start;
+	const __u64 base_gfn = MSHV_TEST_COW_GPA / MSHV_HV_PAGE_SIZE;
+	struct mshv_user_mem_region mem = {
+		.size = 16 * MSHV_HV_PAGE_SIZE,
+		.guest_pfn = base_gfn,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	struct mshv_user_mem_region code_mem = {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_CODE_GPA / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_EXECUTABLE,
+	};
+	struct mshv_install_intercept intercept = {
+		/* Hyper-V rejects single-direction I/O intercept masks. */
+		.access_type_mask = (1U << MSHV_TEST_ACCESS_READ) |
+				    (1U << MSHV_TEST_ACCESS_WRITE),
+		.intercept_type = 0, /* HV_INTERCEPT_TYPE_X64_IO_PORT */
+		.intercept_parameter = 0xe9,
+	};
+	struct mshv_create_vp create_vp = {};
+	__u8 *guest_mem, *guest_code;
+	int partition_fd, vp_fd;
+	__u32 value;
+
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return, "COW guest requires 4 KiB host pages");
+
+	guest_mem = mmap(NULL, mem.size, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, guest_mem);
+	/* Keep 4 KiB host pages so one page can be dropped alone. */
+	ASSERT_EQ(0, madvise(guest_mem, mem.size, MADV_NOHUGEPAGE));
+
+	partition_fd = create_initialized_partition(self->fd,
+						    1ULL << MSHV_PT_BIT_LAPIC);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+	guest_code = mmap(NULL, code_mem.size, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, guest_code);
+	ASSERT_LE(code_size, code_mem.size);
+	memcpy(guest_code, mshv_guest_code_start, code_size);
+	code_mem.userspace_addr = (uintptr_t)guest_code;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &code_mem));
+	mem.userspace_addr = (uintptr_t)guest_mem;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INSTALL_INTERCEPT, &intercept))
+		TH_LOG("installing COW I/O intercept failed: %s",
+		       strerror(errno));
+	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	ASSERT_GE(vp_fd, 0);
+
+	/* With DS based at 0 the COW guest accesses gfn 2, else gfn 3. */
+	cow_run_guest_at(_metadata, vp_fd, mshv_guest_cow_write, 0);
+	memcpy(&value, guest_mem, sizeof(value));
+	ASSERT_EQ(MSHV_TEST_COW_VALUE, value);
+
+	ASSERT_EQ(0, madvise(guest_mem + MSHV_HV_PAGE_SIZE,
+			     MSHV_HV_PAGE_SIZE, MADV_DONTNEED));
+	ASSERT_EQ(0, mshv_test_gpa_trace_clear(&self->trace));
+	ASSERT_EQ(0, mshv_test_vp_setup(vp_fd,
+			MSHV_TEST_START_CODE(mshv_guest_cow_start),
+			MSHV_HV_PAGE_SIZE));
+	cow_expect_guest_value(_metadata, vp_fd, 0);
+	ASSERT_LE(1, mshv_test_gpa_trace_count(&self->trace, base_gfn + 1, 'R'))
+		TH_LOG("reading dropped gfn %#llx raised no read intercept",
+		       (unsigned long long)base_gfn + 1);
+
+	ASSERT_EQ(0, mshv_test_gpa_trace_clear(&self->trace));
+	cow_run_guest_at(_metadata, vp_fd, mshv_guest_cow_write, 0);
+	EXPECT_EQ(0, mshv_test_gpa_trace_count(&self->trace, base_gfn, 'W'))
+		TH_LOG("read fault on gfn %#llx made gfn %#llx read-only",
+		       (unsigned long long)base_gfn + 1,
+		       (unsigned long long)base_gfn);
+
+	/* The read-faulted zero page must still take a write fault. */
+	ASSERT_EQ(0, mshv_test_gpa_trace_clear(&self->trace));
+	cow_run_guest_at(_metadata, vp_fd, mshv_guest_cow_write,
+			 MSHV_HV_PAGE_SIZE);
+	EXPECT_LE(1, mshv_test_gpa_trace_count(&self->trace, base_gfn + 1, 'W'))
+		TH_LOG("writing zero-page gfn %#llx raised no write intercept",
+		       (unsigned long long)base_gfn + 1);
+	memcpy(&value, guest_mem + MSHV_HV_PAGE_SIZE, sizeof(value));
+	EXPECT_EQ(MSHV_TEST_COW_VALUE, value);
+
+	mem.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	EXPECT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem));
+	EXPECT_EQ(0, close(vp_fd));
+	EXPECT_EQ(0, close(partition_fd));
+	EXPECT_EQ(0, munmap(guest_code, code_mem.size));
+	EXPECT_EQ(0, munmap(guest_mem, mem.size));
+}
 #else
 TEST_F(mshv_memory, guest_memory_file_backed_cow)
 {
@@ -5781,6 +5923,11 @@ TEST_F(mshv_memory, guest_memory_file_backed_cow)
 }
 
 TEST_F(mshv_memory, guest_memory_file_backed_cow_two_mappings)
+{
+	SKIP(return, "COW guest currently requires x86-64");
+}
+
+TEST_F(mshv_memory_trace, guest_memory_read_fault_keeps_writable)
 {
 	SKIP(return, "COW guest currently requires x86-64");
 }

@@ -47,6 +47,21 @@ int create_partition(int mshv_fd, __u64 flags);
 int create_initialized_partition(int mshv_fd, __u64 flags);
 int create_cow_file(off_t size);
 
+/*
+ * A private tracefs instance recording mshv_handle_gpa_intercept events,
+ * isolated from the global trace buffer and from other tracing users.
+ */
+struct mshv_test_gpa_trace {
+	char dir[96];
+};
+
+int mshv_test_gpa_trace_create(struct mshv_test_gpa_trace *trace);
+void mshv_test_gpa_trace_destroy(struct mshv_test_gpa_trace *trace);
+int mshv_test_gpa_trace_clear(const struct mshv_test_gpa_trace *trace);
+/* Count recorded intercepts of @access ('R', 'W' or 'X') on @gfn. */
+int mshv_test_gpa_trace_count(const struct mshv_test_gpa_trace *trace,
+			      __u64 gfn, char access);
+
 /* Return poll's readiness count or -1; retry EINTR within the original timeout. */
 int mshv_test_wait_readable(int fd, int timeout_ms, short *revents);
 int64_t mshv_test_now_ms(void);
