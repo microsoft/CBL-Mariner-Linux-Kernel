@@ -261,7 +261,7 @@ int create_initialized_partition(int mshv_fd, __u64 flags)
 	return -1;
 }
 
-int create_cow_file(void)
+int create_cow_file(off_t size)
 {
 	char path[] = "/tmp/mshv-cow-XXXXXX";
 	int fd, saved_errno;
@@ -274,8 +274,8 @@ int create_cow_file(void)
 	if (unlink(path))
 		goto fail;
 
-	/* Extending a new file supplies exactly two zero-filled 4 KiB pages. */
-	if (ftruncate(fd, 2 * MSHV_HV_PAGE_SIZE))
+	/* Extending a new file supplies exactly @size zero-filled bytes. */
+	if (ftruncate(fd, size))
 		goto fail;
 
 	return fd;

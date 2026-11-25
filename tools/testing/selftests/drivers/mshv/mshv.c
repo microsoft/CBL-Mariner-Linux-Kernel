@@ -5586,7 +5586,7 @@ TEST_F(mshv_memory, guest_memory_file_backed_cow)
 	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
 		SKIP(return, "COW guest requires 4 KiB host pages");
 
-	file_fd = create_cow_file();
+	file_fd = create_cow_file(sizeof(zeros));
 	ASSERT_GE(file_fd, 0)
 		TH_LOG("creating COW backing file failed: %s", strerror(errno));
 	ASSERT_EQ(0, fstat(file_fd, &st));
@@ -5651,8 +5651,136 @@ TEST_F(mshv_memory, guest_memory_file_backed_cow)
 	EXPECT_EQ(0, munmap(file_mem, mem.size));
 	EXPECT_EQ(0, close(file_fd));
 }
+
+/*
+ * Goal: a guest write through one private mapping of a file must stay
+ * private to that mapping.
+ * Preconditions: x86-64, 4 KiB host pages, movable regions. A 1024-page
+ * zero-filled file is mapped twice with MAP_PRIVATE and PROT_READ|WRITE;
+ * each mapping backs a writable guest region (A at gfn 0x10, B after A).
+ * Postconditions: the guest reads back its write to page 2 of A; that page
+ * holds the value in mapping A only; all other pages of A, all of mapping
+ * B, and the file contents (read through a fresh mapping after both are
+ * unmapped) remain zero.
+ */
+TEST_F(mshv_memory, guest_memory_file_backed_cow_two_mappings)
+{
+	const size_t code_size = mshv_guest_code_end - mshv_guest_code_start;
+	const size_t file_size = 1024 * MSHV_HV_PAGE_SIZE;
+	const size_t page2 = 2 * MSHV_HV_PAGE_SIZE;
+	const __u64 base_a = 0x10;
+	struct mshv_user_mem_region mem_a = {
+		.size = file_size,
+		.guest_pfn = base_a,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	struct mshv_user_mem_region mem_b = {
+		.size = file_size,
+		.guest_pfn = base_a + file_size / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_WRITABLE,
+	};
+	struct mshv_user_mem_region code_mem = {
+		.size = MSHV_HV_PAGE_SIZE,
+		.guest_pfn = MSHV_TEST_CODE_GPA / MSHV_HV_PAGE_SIZE,
+		.flags = 1U << MSHV_SET_MEM_BIT_EXECUTABLE,
+	};
+	struct mshv_install_intercept intercept = {
+		/* Hyper-V rejects single-direction I/O intercept masks. */
+		.access_type_mask = (1U << MSHV_TEST_ACCESS_READ) |
+				    (1U << MSHV_TEST_ACCESS_WRITE),
+		.intercept_type = 0, /* HV_INTERCEPT_TYPE_X64_IO_PORT */
+		.intercept_parameter = 0xe9,
+	};
+	struct mshv_create_vp create_vp = {};
+	struct mshv_run_vp run;
+	__u8 *map_a, *map_b, *file_mem, *zeros, *guest_code;
+	struct stat st;
+	__u32 value;
+	int partition_fd, vp_fd, file_fd;
+
+	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
+		SKIP(return, "COW guest requires 4 KiB host pages");
+
+	zeros = calloc(1, file_size);
+	ASSERT_NE(NULL, zeros);
+	file_fd = create_cow_file(file_size);
+	ASSERT_GE(file_fd, 0)
+		TH_LOG("creating COW backing file failed: %s", strerror(errno));
+	ASSERT_EQ(0, fstat(file_fd, &st));
+	ASSERT_EQ((off_t)file_size, st.st_size);
+
+	map_a = mmap(NULL, file_size, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+		     file_fd, 0);
+	ASSERT_NE(MAP_FAILED, map_a);
+	map_b = mmap(NULL, file_size, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+		     file_fd, 0);
+	ASSERT_NE(MAP_FAILED, map_b);
+
+	partition_fd = create_initialized_partition(self->fd,
+						    1ULL << MSHV_PT_BIT_LAPIC);
+	ASSERT_GE(partition_fd, 0)
+		TH_LOG("partition initialization failed: %s", strerror(errno));
+	guest_code = mmap(NULL, code_mem.size, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, guest_code);
+	ASSERT_LE(code_size, code_mem.size);
+	memcpy(guest_code, mshv_guest_code_start, code_size);
+	code_mem.userspace_addr = (uintptr_t)guest_code;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &code_mem));
+	mem_a.userspace_addr = (uintptr_t)map_a;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem_a));
+	mem_b.userspace_addr = (uintptr_t)map_b;
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem_b));
+	ASSERT_EQ(0, ioctl(partition_fd, MSHV_INSTALL_INTERCEPT, &intercept))
+		TH_LOG("installing COW I/O intercept failed: %s",
+		       strerror(errno));
+	vp_fd = ioctl(partition_fd, MSHV_CREATE_VP, &create_vp);
+	ASSERT_GE(vp_fd, 0);
+
+	/* With DS at region A, DS:MSHV_TEST_COW_GPA is its page 2. */
+	_Static_assert(MSHV_TEST_COW_GPA == 2 * MSHV_HV_PAGE_SIZE, "COW page");
+	ASSERT_EQ(0, mshv_test_vp_setup(vp_fd,
+			MSHV_TEST_START_CODE(mshv_guest_cow_start),
+			base_a * MSHV_HV_PAGE_SIZE));
+	cow_expect_guest_value(_metadata, vp_fd, 0);
+	cow_run_guest(_metadata, vp_fd, mshv_guest_cow_write,
+		      MSHV_TEST_IO_INTERCEPT, &run);
+	cow_expect_guest_value(_metadata, vp_fd, MSHV_TEST_COW_VALUE);
+
+	memcpy(&value, map_a + page2, sizeof(value));
+	EXPECT_EQ(MSHV_TEST_COW_VALUE, value)
+		TH_LOG("guest write is not visible in its own mapping");
+	EXPECT_EQ(0, memcmp(map_a, zeros, page2));
+	EXPECT_EQ(0, memcmp(map_a + page2 + sizeof(value), zeros,
+			    file_size - page2 - sizeof(value)));
+	EXPECT_EQ(0, memcmp(map_b, zeros, file_size))
+		TH_LOG("guest write leaked into the second private mapping");
+
+	mem_a.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	EXPECT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem_a));
+	mem_b.flags = 1U << MSHV_SET_MEM_BIT_UNMAP;
+	EXPECT_EQ(0, ioctl(partition_fd, MSHV_SET_GUEST_MEMORY, &mem_b));
+	EXPECT_EQ(0, close(vp_fd));
+	EXPECT_EQ(0, close(partition_fd));
+	EXPECT_EQ(0, munmap(guest_code, code_mem.size));
+	EXPECT_EQ(0, munmap(map_a, file_size));
+	EXPECT_EQ(0, munmap(map_b, file_size));
+
+	file_mem = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, file_fd, 0);
+	ASSERT_NE(MAP_FAILED, file_mem);
+	EXPECT_EQ(0, memcmp(file_mem, zeros, file_size))
+		TH_LOG("guest write modified the backing file");
+	EXPECT_EQ(0, munmap(file_mem, file_size));
+	EXPECT_EQ(0, close(file_fd));
+	free(zeros);
+}
 #else
 TEST_F(mshv_memory, guest_memory_file_backed_cow)
+{
+	SKIP(return, "COW guest currently requires x86-64");
+}
+
+TEST_F(mshv_memory, guest_memory_file_backed_cow_two_mappings)
 {
 	SKIP(return, "COW guest currently requires x86-64");
 }
@@ -5673,7 +5801,7 @@ TEST_F(mshv_memory, guest_memory_file_backed_cow_host)
 	if (sysconf(_SC_PAGESIZE) != MSHV_HV_PAGE_SIZE)
 		SKIP(return, "COW mapping requires 4 KiB host pages");
 
-	file_fd = create_cow_file();
+	file_fd = create_cow_file(sizeof(zeros));
 	ASSERT_GE(file_fd, 0)
 		TH_LOG("creating COW backing file failed: %s", strerror(errno));
 	ASSERT_EQ(0, fstat(file_fd, &st));

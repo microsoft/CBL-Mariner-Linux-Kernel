@@ -45,7 +45,7 @@ struct irqfd_writer {
 void *write_irqfd(void *data);
 int create_partition(int mshv_fd, __u64 flags);
 int create_initialized_partition(int mshv_fd, __u64 flags);
-int create_cow_file(void);
+int create_cow_file(off_t size);
 
 /* Return poll's readiness count or -1; retry EINTR within the original timeout. */
 int mshv_test_wait_readable(int fd, int timeout_ms, short *revents);
