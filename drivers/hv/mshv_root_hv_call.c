@@ -1297,13 +1297,12 @@ int hv_call_install_intercept(u64 partition_id, u32 access_type,
 /*
  * Like hv_call_set_partition_property(), but returns the hypervisor status
  * and does not log failures. Use it when some failures are expected.
- * completion_handler must not be NULL.
+ * The completion callback must not be NULL.
  */
-u64
-hv_call_set_partition_property_status(u64 partition_id, u64 property_code,
-				      u64 property_value,
-				      void (*completion_handler)(void *, u64 *),
-				      void *completion_data)
+u64 hv_call_set_partition_property_status(u64 partition_id, u64 property_code,
+					  u64 property_value,
+					  void (*complete)(void *, u64 *),
+					  void *completion_data)
 {
 	u64 status;
 	unsigned long flags;
@@ -1320,7 +1319,7 @@ hv_call_set_partition_property_status(u64 partition_id, u64 property_code,
 	local_irq_restore(flags);
 
 	if (unlikely(status == HV_STATUS_CALL_PENDING))
-		completion_handler(completion_data, &status);
+		complete(completion_data, &status);
 
 	return status;
 }

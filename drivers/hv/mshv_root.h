@@ -364,11 +364,10 @@ int hv_call_modify_spa_host_access(u64 partition_id, struct page **pages,
 int hv_call_get_partition_property_ex(u64 partition_id, u64 property_code, u64 arg,
 				      void *property_value, size_t property_value_sz);
 
-u64
-hv_call_set_partition_property_status(u64 partition_id, u64 property_code,
-				      u64 property_value,
-				      void (*completion_handler)(void *, u64 *),
-				      void *completion_data);
+u64 hv_call_set_partition_property_status(u64 partition_id, u64 property_code,
+					  u64 property_value,
+					  void (*complete)(void *, u64 *),
+					  void *completion_data);
 
 /* Deprecated hv_call wrappers - backward compat */
 int hv_call_install_intercept(u64 partition_id, u32 access_type,

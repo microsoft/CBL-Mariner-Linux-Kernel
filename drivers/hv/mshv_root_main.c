@@ -1843,14 +1843,17 @@ static int mshv_partition_create_region(struct mshv_partition *partition,
 		spin_unlock(&partition->pt_mem_regions_lock);
 		return -EEXIST;
 	}
+
 	hlist_for_each_entry(rg, &partition->pt_retired_regions, hnode) {
 		if (rg->mreg_unmapped ||
 		    mem->guest_pfn + nr_pages <= rg->start_gfn ||
 		    rg->start_gfn + rg->nr_pages <= mem->guest_pfn)
 			continue;
+
 		spin_unlock(&partition->pt_mem_regions_lock);
 		return -EEXIST;
 	}
+
 	spin_unlock(&partition->pt_mem_regions_lock);
 
 	rg = mshv_region_create(mem->guest_pfn, nr_pages,
@@ -2059,6 +2062,7 @@ mshv_unmap_user_memory(struct mshv_partition *partition,
 		ret = mshv_region_unmap(region);
 		if (ret)
 			return ret;
+
 		/* Keep private backing pinned until partition finalization. */
 		spin_lock(&partition->pt_mem_regions_lock);
 		hlist_del(&region->hnode);
@@ -3063,40 +3067,35 @@ get_vp_signaled_count(struct mshv_vp *vp, u64 *count)
 	return ret;
 }
 
+static s64 vp_signal_delta(const struct mshv_vp *vp, u64 target)
+{
+	return (s64)(target - atomic64_read(&vp->run.vp_signaled_count));
+}
+
 static int
 drain_vp_signals(struct mshv_vp *vp)
 {
-	u64 hv_signal_count;
-	u64 vp_signal_count;
+	u64 target;
 	int ret;
 
-	ret = get_vp_signaled_count(vp, &hv_signal_count);
+	ret = get_vp_signaled_count(vp, &target);
 	if (ret)
 		return ret;
 
-	vp_signal_count = atomic64_read(&vp->run.vp_signaled_count);
-
 	/*
-	 * There should be at most 1 outstanding notification, but be extra
-	 * careful anyway.
+	 * Drain through the sampled count. If dispatch-disable failed, the
+	 * ISR may pass the sample before we observe it. Use a signed delta
+	 * so the comparison also works across counter wrap.
 	 */
-	while (hv_signal_count != vp_signal_count) {
-		WARN_ON(hv_signal_count - vp_signal_count != 1);
-
-		ret = wait_event_interruptible(vp->run.vp_suspend_queue,
-					       vp->run.kicked_by_hv);
-		if (ret)
-			return ret;
-		vp->run.kicked_by_hv = false;
-		vp_signal_count = atomic64_read(&vp->run.vp_signaled_count);
-	}
+	WARN_ON(vp_signal_delta(vp, target) > 1);
+	wait_event(vp->run.vp_suspend_queue, vp_signal_delta(vp, target) <= 0);
 
 	trace_mshv_drain_vp_signals(vp->vp_partition->pt_id, vp->vp_index);
 
 	return 0;
 }
 
-static int drain_all_vps(const struct mshv_partition *partition)
+static void drain_all_vps(const struct mshv_partition *partition)
 {
 	struct mshv_vp *vp;
 	int i, err, ret = 0;
@@ -3110,19 +3109,18 @@ static int drain_all_vps(const struct mshv_partition *partition)
 		vp = partition->pt_vp_array[i];
 		if (!vp)
 			continue;
-		/*
-		 * Disable dispatching of the VP in the hypervisor. After this
-		 * the hypervisor guarantees it won't generate any signals for
-		 * the VP and the hypervisor's VP signal count won't change.
-		 */
+
 		err = disable_vp_dispatch(vp);
-		if (!err)
-			err = drain_vp_signals(vp);
+		if (err && !ret)
+			ret = err;
+
+		err = drain_vp_signals(vp);
 		if (err && !ret)
 			ret = err;
 	}
 
-	return ret;
+	WARN(ret, "mshv: p%llu: VP drain failed, continuing teardown: %d\n",
+	     partition->pt_id, ret);
 }
 
 static void
@@ -3149,8 +3147,9 @@ static int mshv_snp_set_isolation_property(struct mshv_partition *partition,
 		return ret;
 
 	*status = hv_call_set_partition_property_status(
-		partition->pt_id, code, value, mshv_async_hvcall_handler,
-		partition);
+			partition->pt_id, code, value,
+			mshv_async_hvcall_handler, partition);
+
 	return 0;
 }
 
@@ -3222,6 +3221,7 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 				ret = err;
 		}
 	}
+
 	hlist_for_each_entry_safe(region, n, &partition->pt_retired_regions,
 				  hnode) {
 		err = mshv_region_unmap(region);
@@ -3275,6 +3275,35 @@ static int destroy_snp_partition_state(struct mshv_partition *partition)
 }
 #endif
 
+static int mshv_teardown_finalize_partition(u64 partition_id)
+{
+	int ret = hv_call_finalize_partition(partition_id);
+
+	WARN(ret,
+	     "mshv: p%llu: Failed to finalize partition, retaining resources: %d\n",
+	     partition_id, ret);
+	return ret;
+}
+
+static void mshv_teardown_delete_partition(u64 partition_id)
+{
+	int ret;
+
+	/* Withdraw and free all pages we deposited. */
+	ret = hv_call_withdraw_memory(U64_MAX, NUMA_NO_NODE, partition_id);
+	WARN(ret, "mshv: p%llu: Failed to withdraw partition memory: %d\n",
+	     partition_id, ret);
+
+	/*
+	 * The hypervisor keeps the partition, and any SEV-SNP slot it uses,
+	 * until this succeeds.
+	 */
+	ret = hv_call_delete_partition(partition_id);
+	WARN(ret,
+	     "mshv: p%llu: Failed to delete partition, hypervisor resources leaked: %d\n",
+	     partition_id, ret);
+}
+
 /*
  * Tear down a partition and remove it from the list.
  * Partition's refcount must be 0
@@ -3315,18 +3344,11 @@ static void destroy_partition(struct mshv_partition *partition)
 #endif
 
 		/*
-		 * Drain root-scheduler signals while VPs are still reachable
-		 * from the partition list. Retain their backing on failure.
+		 * Drain root-scheduler signals while the ISR can find the VPs.
+		 * Finalization, not a successful drain, gates their release.
 		 */
-		if (hv_scheduler_type == HV_SCHEDULER_TYPE_ROOT) {
-			ret = drain_all_vps(partition);
-			if (WARN(ret,
-				 "mshv: p%llu: Failed to drain VPs, retaining partition: %d\n",
-				 partition->pt_id, ret)) {
-				__module_get(THIS_MODULE);
-				return;
-			}
-		}
+		if (hv_scheduler_type == HV_SCHEDULER_TYPE_ROOT)
+			drain_all_vps(partition);
 
 		/* Keep ISR-visible VPs until successful finalization. */
 		for (i = 0; i < MSHV_MAX_VPS; ++i) {
@@ -3374,10 +3396,7 @@ static void destroy_partition(struct mshv_partition *partition)
 		 * VPs are gone. On failure, retain the partition, its regions
 		 * and ISR-visible VPs; host access alone does not revoke GPAs.
 		 */
-		ret = hv_call_finalize_partition(partition->pt_id);
-		if (WARN(ret,
-			 "mshv: p%llu: Failed to finalize partition, retaining resources: %d\n",
-			 partition->pt_id, ret)) {
+		if (mshv_teardown_finalize_partition(partition->pt_id)) {
 			__module_get(THIS_MODULE);
 			return;
 		}
@@ -3418,20 +3437,7 @@ static void destroy_partition(struct mshv_partition *partition)
 		mshv_region_put(region);
 	}
 
-	/* Withdraw and free all pages we deposited */
-	ret = hv_call_withdraw_memory(U64_MAX, NUMA_NO_NODE, partition->pt_id);
-	WARN(ret, "mshv: p%llu: Failed to withdraw partition memory: %d\n",
-	     partition->pt_id, ret);
-
-	/*
-	 * The hypervisor keeps the partition, and any SEV-SNP slot it uses,
-	 * until this succeeds.
-	 */
-	ret = hv_call_delete_partition(partition->pt_id);
-	WARN(ret,
-	     "mshv: p%llu: Failed to delete partition, hypervisor resources leaked: %d\n",
-	     partition->pt_id, ret);
-
+	mshv_teardown_delete_partition(partition->pt_id);
 	mshv_free_routing_table(partition);
 	kfree_rcu(partition, pt_rcu);
 	return;
