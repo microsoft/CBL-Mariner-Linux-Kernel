@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 #include <linux/export.h>
 #include <linux/moduleparam.h>
+#include <linux/sched.h>
 #include <asm/mshyperv.h>
 
 #include "mshv_root.h"
@@ -436,6 +437,7 @@ int hv_call_unmap_gpa_pages(u64 partition_id, u64 gfn, u64 page_count_4k,
 		status = hv_do_rep_hypercall(HVCALL_UNMAP_GPA_PAGES, rep_count,
 					     0, input_page, NULL);
 		local_irq_restore(irq_flags);
+		cond_resched();
 
 		completed = hv_repcomp(status);
 		if (!hv_result_success(status)) {
