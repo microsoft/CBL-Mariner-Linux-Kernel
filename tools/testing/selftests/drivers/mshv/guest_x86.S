@@ -11,7 +11,6 @@
 */
 #include "guest.h"
 
-#if defined(__x86_64__)
 	.section .rodata
 	.code16
 
@@ -186,6 +185,5 @@ mshv_guest_msr_end:
 	check_guest_size mshv_guest_msr_start, mshv_guest_msr_end
 mshv_guest_code_end:
 	check_guest_size mshv_guest_code_start, mshv_guest_code_end
-#endif
 
 	.section .note.GNU-stack,"",%progbits

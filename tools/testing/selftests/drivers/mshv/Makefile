@@ -7,7 +7,12 @@ LDLIBS += -pthread
 include ../../lib.mk
 
 C_HELPER_OBJS := $(addprefix $(OUTPUT)/,mshv_helpers.o mshv_vp.o)
-HELPER_OBJS := $(C_HELPER_OBJS) $(OUTPUT)/guest_x86.o
+HELPER_OBJS := $(C_HELPER_OBJS)
+ARCH ?= $(shell uname -m)
+# The guest programs are x86 real-mode code.
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+HELPER_OBJS += $(OUTPUT)/guest_x86.o
+endif
 HELPER_HEADERS := mshv_helpers.h mshv_vp.h mshv_test_helpers.h guest.h
 
 EXTRA_CLEAN := $(HELPER_OBJS)
