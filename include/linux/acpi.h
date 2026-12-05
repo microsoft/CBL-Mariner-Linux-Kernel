@@ -591,6 +591,7 @@ acpi_status acpi_run_osc(acpi_handle handle, struct acpi_osc_context *context);
 
 extern bool osc_sb_apei_support_acked;
 extern bool osc_pc_lpi_support_confirmed;
+extern bool acpi_lpi_support_quirk;
 extern bool osc_sb_native_usb4_support_confirmed;
 extern bool osc_sb_cppc2_support_acked;
 extern bool osc_cpc_flexible_adr_space_confirmed;
@@ -1509,6 +1510,12 @@ static inline void acpi_table_upgrade(void) { }
 extern bool acpi_has_watchdog(void);
 #else
 static inline bool acpi_has_watchdog(void) { return false; }
+#endif
+
+#if IS_REACHABLE(CONFIG_ACPI_TAD) && IS_ENABLED(CONFIG_RTC_CLASS)
+bool acpi_has_rtc(void);
+#else
+static inline bool acpi_has_rtc(void) { return false; }
 #endif
 
 #ifdef CONFIG_ACPI_SPCR_TABLE
