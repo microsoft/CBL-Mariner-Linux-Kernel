@@ -1,0 +1,15 @@
+Name                                               SHA1
+----                                               ----
+config/hwe-6.18                                    c83908b9380b85d530b03954d5d70673612605cd
+feature/efi-slack-slots/6.18                       fa451229e919a6019425def9af40e7ea893670d6
+feature/reverts/6.18                               ffeb4078ef4bceef47a7b52c5736d85073d39f4a
+feature/vera-rubin/6.18                            b34f3955ae0e12d45851ead29ada15dd55d6e06c
+feature/secure-boot-lockdown/6.18                  5359c7eba10497385506eb75a4f51dbc07a49246
+feature/platform-key-signing/6.18                  4fb2c6f391b287f82fa29d046774ef5a4cfcb594
+feature/sec-fixes/6.18                             f4150c1a654acce40047ff877e7a05c979b2bed2
+feature/amd-venice/6.18                            b888c3b9573983e30c19844fbaf84938dbb4bc7d
+feature/gb200-virt/6.18                            f8f29f518fc8c056c12bd42636a42c7519683e0b
+feature/fips/6.18                                  04142716552cec26d46c5b4a2eb9d322ba2ea14d
+feature/mana/6.18                                  fe3bb9baf0d940c30a2e57442ea594999c5ae894
+feature/cobalt-200/6.18                            202d2bdf2c6de55acbc118c48b944f4967cbc951
+feature/mlnx-reverts/6.18                          754a57e6840f6a4ce41bf7d0d4c48503c769333a
