@@ -74,7 +74,8 @@
  *            -I../nolibc -o hello hello.c -lgcc
  *
  * The available standard (but limited) include files are:
- *   ctype.h, errno.h, signal.h, stdio.h, stdlib.h, string.h, time.h
+ *   ctype.h, errno.h, signal.h, stdbool.h, stdio.h, stdlib.h, string.h,
+ *   time.h
  *
  * In addition, the following ones are expected to be provided by the compiler:
  *   float.h, stdarg.h, stddef.h
@@ -99,6 +100,7 @@
 #include "ctype.h"
 #include "signal.h"
 #include "unistd.h"
+#include "stdbool.h"
 #include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
