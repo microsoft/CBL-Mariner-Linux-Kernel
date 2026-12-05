@@ -2636,14 +2636,15 @@ static void device_release(struct kobject *kobj)
 	kfree(p);
 }
 
-static const struct ns_common *device_namespace(const struct kobject *kobj)
+static const void *device_namespace(const struct kobject *kobj)
 {
 	const struct device *dev = kobj_to_dev(kobj);
+	const void *ns = NULL;
 
 	if (dev->class && dev->class->namespace)
-		return dev->class->namespace(dev);
+		ns = dev->class->namespace(dev);
 
-	return NULL;
+	return ns;
 }
 
 static void device_get_ownership(const struct kobject *kobj, kuid_t *uid, kgid_t *gid)
