@@ -1,0 +1,12 @@
+Name                                               SHA1
+----                                               ----
+feature/vera-rubin/6.18                            b34f3955ae0e12d45851ead29ada15dd55d6e06c
+feature/reverts/6.18                               ffeb4078ef4bceef47a7b52c5736d85073d39f4a
+feature/secure-boot-lockdown/6.18                  5359c7eba10497385506eb75a4f51dbc07a49246
+feature/platform-key-signing/6.18                  4fb2c6f391b287f82fa29d046774ef5a4cfcb594
+feature/sec-fixes/6.18                             f4150c1a654acce40047ff877e7a05c979b2bed2
+feature/bbr3/6.18                                  8239e6aa719d5cef105c1e087de7dfdc68990324
+feature/fips/6.18                                  04142716552cec26d46c5b4a2eb9d322ba2ea14d
+feature/mana/6.18                                  fe3bb9baf0d940c30a2e57442ea594999c5ae894
+feature/cobalt-200/6.18                            202d2bdf2c6de55acbc118c48b944f4967cbc951
+feature/mlnx-reverts/6.18                          754a57e6840f6a4ce41bf7d0d4c48503c769333a
