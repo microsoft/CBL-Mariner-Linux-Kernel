@@ -1189,24 +1189,24 @@ static void rx_queue_release(struct kobject *kobj)
 	netdev_put(queue->dev, &queue->dev_tracker);
 }
 
-static const struct ns_common *rx_queue_namespace(const struct kobject *kobj)
+static const void *rx_queue_namespace(const struct kobject *kobj)
 {
 	struct netdev_rx_queue *queue = to_rx_queue(kobj);
 	struct device *dev = &queue->dev->dev;
+	const void *ns = NULL;
 
 	if (dev->class && dev->class->namespace)
-		return dev->class->namespace(dev);
+		ns = dev->class->namespace(dev);
 
-	return NULL;
+	return ns;
 }
 
 static void rx_queue_get_ownership(const struct kobject *kobj,
 				   kuid_t *uid, kgid_t *gid)
 {
-	const struct ns_common *ns = rx_queue_namespace(kobj);
+	const struct net *net = rx_queue_namespace(kobj);
 
-	net_ns_get_ownership(ns ? container_of(ns, struct net, ns) : NULL,
-			     uid, gid);
+	net_ns_get_ownership(net, uid, gid);
 }
 
 static const struct kobj_type rx_queue_ktype = {
@@ -1939,24 +1939,24 @@ static void netdev_queue_release(struct kobject *kobj)
 	netdev_put(queue->dev, &queue->dev_tracker);
 }
 
-static const struct ns_common *netdev_queue_namespace(const struct kobject *kobj)
+static const void *netdev_queue_namespace(const struct kobject *kobj)
 {
 	struct netdev_queue *queue = to_netdev_queue(kobj);
 	struct device *dev = &queue->dev->dev;
+	const void *ns = NULL;
 
 	if (dev->class && dev->class->namespace)
-		return dev->class->namespace(dev);
+		ns = dev->class->namespace(dev);
 
-	return NULL;
+	return ns;
 }
 
 static void netdev_queue_get_ownership(const struct kobject *kobj,
 				       kuid_t *uid, kgid_t *gid)
 {
-	const struct ns_common *ns = netdev_queue_namespace(kobj);
+	const struct net *net = netdev_queue_namespace(kobj);
 
-	net_ns_get_ownership(ns ? container_of(ns, struct net, ns) : NULL,
-			     uid, gid);
+	net_ns_get_ownership(net, uid, gid);
 }
 
 static const struct kobj_type netdev_queue_ktype = {
@@ -2193,24 +2193,24 @@ static bool net_current_may_mount(void)
 	return ns_capable(net->user_ns, CAP_SYS_ADMIN);
 }
 
-static struct ns_common *net_grab_current_ns(void)
+static void *net_grab_current_ns(void)
 {
-	struct net *net = current->nsproxy->net_ns;
+	struct net *ns = current->nsproxy->net_ns;
 #ifdef CONFIG_NET_NS
-	if (net)
-		refcount_inc(&net->passive);
+	if (ns)
+		refcount_inc(&ns->passive);
 #endif
-	return net ? to_ns_common(net) : NULL;
+	return ns;
 }
 
-static const struct ns_common *net_initial_ns(void)
+static const void *net_initial_ns(void)
 {
-	return to_ns_common(&init_net);
+	return &init_net;
 }
 
-static const struct ns_common *net_netlink_ns(struct sock *sk)
+static const void *net_netlink_ns(struct sock *sk)
 {
-	return to_ns_common(sock_net(sk));
+	return sock_net(sk);
 }
 
 const struct kobj_ns_type_operations net_ns_type_operations = {
@@ -2260,11 +2260,11 @@ static void netdev_release(struct device *d)
 	kvfree(dev);
 }
 
-static const struct ns_common *net_namespace(const struct device *d)
+static const void *net_namespace(const struct device *d)
 {
 	const struct net_device *dev = to_net_dev(d);
 
-	return to_ns_common(dev_net(dev));
+	return dev_net(dev);
 }
 
 static void net_get_ownership(const struct device *d, kuid_t *uid, kgid_t *gid)
@@ -2410,14 +2410,14 @@ int netdev_change_owner(struct net_device *ndev, const struct net *net_old,
 }
 
 int netdev_class_create_file_ns(const struct class_attribute *class_attr,
-				const struct ns_common *ns)
+				const void *ns)
 {
 	return class_create_file_ns(&net_class, class_attr, ns);
 }
 EXPORT_SYMBOL(netdev_class_create_file_ns);
 
 void netdev_class_remove_file_ns(const struct class_attribute *class_attr,
-				 const struct ns_common *ns)
+				 const void *ns)
 {
 	class_remove_file_ns(&net_class, class_attr, ns);
 }
