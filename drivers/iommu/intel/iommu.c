@@ -1066,7 +1066,8 @@ static void dma_pte_clear_range(struct dmar_domain *domain,
 static void dma_pte_free_level(struct dmar_domain *domain, int level,
 			       int retain_level, struct dma_pte *pte,
 			       unsigned long pfn, unsigned long start_pfn,
-			       unsigned long last_pfn)
+			       unsigned long last_pfn,
+			       struct list_head *freelist)
 {
 	pfn = max(start_pfn, pfn);
 	pte = &pte[pfn_level_offset(pfn, level)];
@@ -1084,7 +1085,7 @@ static void dma_pte_free_level(struct dmar_domain *domain, int level,
 		if (level > 2) {
 			dma_pte_free_level(domain, level - 1, retain_level,
 					   level_pte, level_pfn, start_pfn,
-					   last_pfn);
+					   last_pfn, freelist);
 		}
 
 		/*
@@ -1093,9 +1094,11 @@ static void dma_pte_free_level(struct dmar_domain *domain, int level,
 		 */
 		if (level < retain_level && !(start_pfn > level_pfn ||
 		      last_pfn < level_pfn + level_size(level) - 1)) {
+			struct page *page = virt_to_page(level_pte);
+
 			dma_clear_pte(pte);
 			domain_flush_cache(domain, pte, sizeof(*pte));
-			free_pgtable_page(level_pte);
+			list_add_tail(&page->lru, freelist);
 		}
 next:
 		pfn += level_size(level);
@@ -1103,23 +1106,26 @@ next:
 }
 
 /*
- * clear last level (leaf) ptes and free page table pages below the
- * level we wish to keep intact.
+ * clear last level (leaf) ptes and collect page table pages below the
+ * level we wish to keep intact so they can be freed after flushing.
  */
 static void dma_pte_free_pagetable(struct dmar_domain *domain,
 				   unsigned long start_pfn,
 				   unsigned long last_pfn,
-				   int retain_level)
+				   int retain_level,
+				   struct list_head *freelist)
 {
 	dma_pte_clear_range(domain, start_pfn, last_pfn);
 
 	/* We don't need lock here; nobody else touches the iova range */
 	dma_pte_free_level(domain, agaw_to_level(domain->agaw), retain_level,
-			   domain->pgd, 0, start_pfn, last_pfn);
+			   domain->pgd, 0, start_pfn, last_pfn, freelist);
 
 	/* free pgd */
 	if (start_pfn == 0 && last_pfn == DOMAIN_MAX_PFN(domain->gaw)) {
-		free_pgtable_page(domain->pgd);
+		struct page *pgd_page = virt_to_page(domain->pgd);
+
+		list_add_tail(&pgd_page->lru, freelist);
 		domain->pgd = NULL;
 	}
 }
@@ -2197,14 +2203,18 @@ static void switch_to_super_page(struct dmar_domain *domain,
 					     GFP_ATOMIC);
 
 		if (dma_pte_present(pte)) {
+			LIST_HEAD(freelist);
+
 			dma_pte_free_pagetable(domain, start_pfn,
 					       start_pfn + lvl_pages - 1,
-					       level + 1);
+					       level + 1, &freelist);
 
 			xa_for_each(&domain->iommu_array, i, info)
 				iommu_flush_iotlb_psi(info->iommu, domain,
 						      start_pfn, lvl_pages,
 						      0, 0);
+
+			put_pages_list(&freelist);
 		}
 
 		pte++;
