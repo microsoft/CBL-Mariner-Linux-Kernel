@@ -1249,6 +1249,9 @@
 /* Deprecated old name, replaced with PCI_DOE_DATA_OBJECT_DISC_RSP_3_TYPE */
 #define PCI_DOE_DATA_OBJECT_DISC_RSP_3_PROTOCOL		PCI_DOE_DATA_OBJECT_DISC_RSP_3_TYPE
 
+/* CXL 3.2 8.1.3: CXL Device Capability */
+#define CXL_DVSEC_CACHE_CAPABLE				_BITUL(0)
+
 /* Compute Express Link (CXL r3.1, sec 8.1.5) */
 #define PCI_DVSEC_CXL_PORT				3
 #define PCI_DVSEC_CXL_PORT_CTL				0x0c
@@ -1266,7 +1269,6 @@
 /* CXL 3.2 8.1.3: PCIe DVSEC for CXL Device */
 #define CXL_DVSEC_PCIE_DEVICE				0
 #define  CXL_DVSEC_CAP_OFFSET				0xA
-#define   CXL_DVSEC_CACHE_CAPABLE			_BITUL(0)
 #define   CXL_DVSEC_MEM_CAPABLE				_BITUL(2)
 #define   CXL_DVSEC_HDM_COUNT_MASK			__GENMASK(5, 4)
 #define  CXL_DVSEC_CTRL_OFFSET				0xC
